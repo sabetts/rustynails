@@ -1791,14 +1791,14 @@ impl Buffer {
             return;
         }
         if self.is_irc() {
-            if self.point.col > self.prompt_len {
+            let mut chars: Vec<char> = self.input().chars().collect();
+            if !chars.is_empty() && self.point.col > self.prompt_len {
+                let idx = (self.point.col - self.prompt_len - 1).min(chars.len() - 1);
                 self.record_input_undo();
-                let mut chars: Vec<char> = self.input().chars().collect();
-                let idx = self.point.col - self.prompt_len - 1;
                 chars.remove(idx);
                 let text: String = chars.into_iter().collect();
                 self.input_set(&text);
-                self.point.col -= 1;
+                self.point.col = self.prompt_len + idx;
             }
         } else if self.point.col > 0 {
             let row = self.point.row;
@@ -2075,11 +2075,12 @@ impl Buffer {
             if s > e {
                 return false;
             }
+            let added = text.chars().count();
             self.record_input_undo();
             chars.splice(s..e, text.chars());
-            let text: String = chars.into_iter().collect();
-            self.input_set(&text);
-            self.point = Pos::new(row, base + s + text.chars().count());
+            let joined: String = chars.into_iter().collect();
+            self.input_set(&joined);
+            self.point = Pos::new(row, base + s + added);
         } else {
             let row = start.row;
             let mut chars = self.lines[row].chars();
@@ -2642,6 +2643,36 @@ mod tests {
         assert!(b.replace_range(Pos::new(0, 6), Pos::new(0, 11), "there"));
         assert_eq!(b.line_text(0), "hello there");
         assert_eq!(b.point(), Pos::new(0, 11));
+    }
+
+    #[test]
+    fn replace_range_leaves_point_after_replacement_in_irc_input() {
+        let mut b = Buffer::with_prompt("> ");
+        let input = "some long prefix text ending with erand";
+        b.set_input(input);
+        let start = b.prompt_len() + input.find("erand").unwrap();
+        let end = start + "erand".chars().count();
+        assert!(b.replace_range(
+            Pos::new(b.last_row(), start),
+            Pos::new(b.last_row(), end),
+            "errand"
+        ));
+        assert_eq!(b.input(), "some long prefix text ending with errand");
+        assert_eq!(
+            b.point(),
+            Pos::new(b.last_row(), b.prompt_len() + input.len() - 5 + 6)
+        );
+        b.delete_backward();
+        assert_eq!(b.input(), "some long prefix text ending with erran");
+    }
+
+    #[test]
+    fn delete_backward_irc_input_does_not_panic_with_stale_point() {
+        let mut b = Buffer::with_prompt("> ");
+        b.set_input("hello");
+        b.point = Pos::new(b.last_row(), b.prompt_len() + 100);
+        b.delete_backward();
+        assert_eq!(b.input(), "hell");
     }
 
     #[test]
