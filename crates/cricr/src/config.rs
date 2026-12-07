@@ -155,6 +155,7 @@ scrollback_lines = 100000
 fill_column = 80      # max word-wrap column; narrow windows wrap sooner (0 = off)
 clipboard = true      # mirror kills/copies to the system clipboard (OSC 52)
 title_badge = true    # show buffers with activity in the terminal title (OSC 2)
+herdr_status = false  # mark the Herdr terminal "done" when a message arrives (OSC 7501)
 background = "dark"   # or "light"
 mouse = true          # capture mouse events for URL clicks, wheel scrolling, and divider dragging
 window_number_delay_ms = 250  # M-g overlay delay in milliseconds
@@ -382,6 +383,16 @@ mod tests {
 
         let cfg: Config = toml::from_str("[ui]\ntitle_badge = false\n").unwrap();
         assert!(!cfg.ui.title_badge);
+    }
+
+    #[test]
+    fn herdr_status_defaults_off() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(!cfg.ui.herdr_status);
+        assert!(TEMPLATE.contains("herdr_status"));
+
+        let cfg: Config = toml::from_str("[ui]\nherdr_status = true\n").unwrap();
+        assert!(cfg.ui.herdr_status);
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub struct UiConfig {
     pub fill_column: usize,
     /// `rcirc`: show buffers with pending activity in the terminal title.
     pub title_badge: bool,
+    /// `rcirc`: tell a Herdr terminal (OSC 7501) when a message arrives.
+    pub herdr_status: bool,
     /// `diredrs`: list dotfiles, like `ls -a`.
     pub show_hidden: bool,
     /// `diredrs`: show file sizes in human-readable units (K, M, G).
@@ -86,6 +88,7 @@ impl Default for UiConfig {
             scrollback_lines: 100_000,
             fill_column: 80,
             title_badge: true,
+            herdr_status: false,
             show_hidden: true,
             human_sizes: true,
             scroll_margin: 1,

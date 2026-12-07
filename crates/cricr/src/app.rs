@@ -133,6 +133,10 @@ pub struct Chan {
     pub unread: usize,
     /// Whether our nick was mentioned since the last visit.
     pub mentioned: bool,
+    /// Whether a direct message arrived since the last visit (Herdr `blocked`).
+    pub dm_waiting: bool,
+    /// Whether we spoke here and are waiting for a reply (Herdr `working`).
+    pub awaiting_reply: bool,
     /// Row of the first unread line since the last visit.
     pub first_unread: Option<usize>,
     /// Row of the inserted "read up to here" separator line, if present.
@@ -218,6 +222,7 @@ impl emacs::registry::BufferHost for App {
     fn after_switch(&mut self, _old: usize, new: usize) {
         self.buffers[new].unread = 0;
         self.buffers[new].mentioned = false;
+        self.buffers[new].dm_waiting = false;
         // Follow the newest output only if we were already at the end there;
         // otherwise leave point where the user last had it.
         if self.buffers[new].buffer.at_end() {
@@ -277,6 +282,7 @@ impl emacs::registry::BufferHost for App {
             restore_view(&mut self.buffers[buffer].buffer, view);
             self.buffers[buffer].unread = 0;
             self.buffers[buffer].mentioned = false;
+            self.buffers[buffer].dm_waiting = false;
             self.next_active_origin = None;
             self.visit_seq += 1;
             self.buffers[buffer].last_visited = self.visit_seq;
@@ -636,6 +642,12 @@ pub struct App {
     history_dir: Option<PathBuf>,
     /// The terminal title last written, so it is only emitted when it changes.
     last_title: String,
+    /// A message arrived since Herdr was last told (`ui.herdr_status`).
+    herdr_pending: bool,
+    /// A reply arrived in a buffer we were waiting on, since Herdr was told.
+    herdr_reply: bool,
+    /// The state Herdr was last told.
+    herdr_last: Option<&'static str>,
     /// When dirty scrollback should next be flushed by the GUI timer loop.
     history_flush_at: Instant,
     /// Runtime used to spawn network tasks. `None` when no reactor is running
@@ -704,6 +716,9 @@ impl App {
             last_push_row: 0,
             history_dir,
             last_title: String::new(),
+            herdr_pending: false,
+            herdr_reply: false,
+            herdr_last: None,
             history_flush_at,
             runtime,
             event_tx,
@@ -852,6 +867,8 @@ impl App {
             nicks: Vec::new(),
             unread: 0,
             mentioned: false,
+            dm_waiting: false,
+            awaiting_reply: false,
             first_unread: None,
             marker_row: None,
             idle_marked: false,
@@ -1281,6 +1298,7 @@ impl App {
         restore_view(&mut self.buffers[buffer].buffer, view);
         self.buffers[buffer].unread = 0;
         self.buffers[buffer].mentioned = false;
+        self.buffers[buffer].dm_waiting = false;
     }
 
     fn split_active_window(&mut self, axis: SplitAxis) {
@@ -1508,6 +1526,82 @@ impl App {
         self.last_title.clear();
     }
 
+    /// Record a message we sent in `buf`: wait there for a reply.
+    fn note_sent(&mut self, buf: usize) {
+        if self.config.ui.herdr_status {
+            self.buffers[buf].awaiting_reply = true;
+        }
+    }
+
+    /// Record a message from someone else, for `sync_herdr`. In a buffer we
+    /// were waiting on it is the reply; a direct message in a buffer we
+    /// aren't viewing also waits for a visit.
+    fn note_message(&mut self, server: usize, buf: usize, from: &str) {
+        if !self.config.ui.herdr_status || from.eq_ignore_ascii_case(&self.our_nick(server)) {
+            return;
+        }
+        if self.buffers[buf].awaiting_reply {
+            self.herdr_reply = true;
+            for b in &mut self.buffers {
+                b.awaiting_reply = false;
+            }
+        } else {
+            self.herdr_pending = true;
+        }
+        let b = &mut self.buffers[buf];
+        if b.kind == Kind::Query && buf != self.current && !b.ignore_activity {
+            b.dm_waiting = true;
+        }
+    }
+
+    /// The Herdr status reports (OSC 7501) owed since the last call:
+    ///
+    /// - `blocked` ("Needs you") while a direct message waits for a visit;
+    /// - `working` after we speak, until someone replies there;
+    /// - `done` when a reply (or any other message) arrives. Herdr treats
+    ///   "done" as news only when it ends a turn, so it always follows
+    ///   `working`; Herdr itself turns it to idle once the pane is looked at.
+    fn herdr_reports(&mut self) -> Vec<&'static str> {
+        let news = std::mem::take(&mut self.herdr_pending) | std::mem::take(&mut self.herdr_reply);
+        let last = self.herdr_last;
+        let reports = if self.buffers.iter().any(|b| b.dm_waiting) {
+            vec!["blocked"]
+        } else if self.buffers.iter().any(|b| b.awaiting_reply) {
+            vec!["working"]
+        } else if news {
+            if last == Some("working") {
+                vec!["done"]
+            } else {
+                vec!["working", "done"]
+            }
+        } else if matches!(last, Some("blocked" | "working")) {
+            // Nothing left to wait for (e.g. the DM was read).
+            vec!["idle"]
+        } else {
+            vec![]
+        };
+        if reports.len() == 1 && Some(reports[0]) == last {
+            return vec![];
+        }
+        if let Some(&state) = reports.last() {
+            self.herdr_last = Some(state);
+        }
+        reports
+    }
+
+    fn sync_herdr(&mut self) {
+        let reports = self.herdr_reports();
+        if reports.is_empty() {
+            return;
+        }
+        let tmux = std::env::var_os("TMUX").is_some();
+        let mut out = std::io::stdout();
+        for state in &reports {
+            let _ = std::io::Write::write_all(&mut out, herdr_sequence(state, tmux).as_bytes());
+        }
+        let _ = std::io::Write::flush(&mut out);
+    }
+
     fn write_title(&self, title: &str) {
         let mut out = std::io::stdout();
         let _ = std::io::Write::write_all(&mut out, title_sequence(title).as_bytes());
@@ -1619,6 +1713,7 @@ impl App {
                         let line = self.chat_line(server, buf, &[], &nick, &text);
                         self.push_current(line);
                     }
+                    self.note_sent(buf);
                     self.send(
                         server,
                         ClientCommand::Privmsg {
@@ -1654,6 +1749,7 @@ impl App {
                     // Sending to a buffer other than the current one is
                     // activity there, just like any other printed message.
                     self.bump_activity(idx, false);
+                    self.note_sent(idx);
                     echoed = true;
                 }
                 // Echo commands (e.g. `/topic`) so they don't just vanish.
@@ -2666,6 +2762,7 @@ impl App {
             self.remove_marker(i);
             self.buffers[i].unread = 0;
             self.buffers[i].mentioned = false;
+            self.buffers[i].dm_waiting = false;
             self.buffers[i].first_unread = None;
         }
         self.message = Some(
@@ -4098,6 +4195,7 @@ impl App {
                 let line = self.chat_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
+                self.note_message(server, idx, &from);
             }
             Event::Notice {
                 from,
@@ -4122,6 +4220,7 @@ impl App {
                 let line = self.action_line(server, idx, &tags, &from, &text);
                 self.push_line(idx, line);
                 self.bump_activity(idx, mentioned);
+                self.note_message(server, idx, &from);
             }
             Event::Ctcp {
                 from,
@@ -4455,6 +4554,7 @@ impl App {
         loop {
             self.render(terminal)?;
             self.sync_title();
+            self.sync_herdr();
             if self.should_quit {
                 self.reset_title();
                 self.shutdown();
@@ -4821,6 +4921,17 @@ fn help_lines() -> Vec<String> {
 /// The OSC 2 escape sequence that sets the terminal title. Control characters
 /// are stripped so a buffer name can never inject an escape sequence, and the
 /// result is length-capped.
+/// A Herdr status report (OSC 7501). Inside tmux it is wrapped for
+/// passthrough, which needs `set -g allow-passthrough all` (tmux 3.3+).
+fn herdr_sequence(state: &str, tmux: bool) -> String {
+    let seq = format!("\u{1b}]7501;state={state}:app=cricr\u{1b}\\");
+    if tmux {
+        format!("\u{1b}Ptmux;{}\u{1b}\\", seq.replace('\u{1b}', "\u{1b}\u{1b}"))
+    } else {
+        seq
+    }
+}
+
 fn title_sequence(title: &str) -> String {
     format!("\u{1b}]2;{}\u{7}", sanitize_title(title))
 }
@@ -6397,6 +6508,89 @@ mod tests {
             Some("\u{1b}]52;c;aGk=\u{7}")
         );
         assert_eq!(osc52_sequence(""), None);
+    }
+
+    #[test]
+    fn herdr_sequence_plain_and_tmux() {
+        assert_eq!(
+            herdr_sequence("done", false),
+            "\u{1b}]7501;state=done:app=cricr\u{1b}\\"
+        );
+        assert_eq!(
+            herdr_sequence("done", true),
+            "\u{1b}Ptmux;\u{1b}\u{1b}]7501;state=done:app=cricr\u{1b}\u{1b}\\\u{1b}\\"
+        );
+    }
+
+    #[test]
+    fn herdr_pending_only_for_others_when_enabled() {
+        let mut app = app_without_servers();
+        app.note_message(0, 0, "alice");
+        assert!(!app.herdr_pending, "off by default");
+
+        app.config.ui.herdr_status = true;
+        let ours = app.our_nick(0);
+        app.note_message(0, 0, &ours);
+        assert!(!app.herdr_pending, "our own messages don't count");
+
+        app.note_message(0, 0, "alice");
+        assert!(app.herdr_pending);
+    }
+
+    #[test]
+    fn herdr_sending_waits_for_a_reply() {
+        let mut app = app_without_servers();
+        app.config.ui.herdr_status = true;
+        let chan = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let other = app.new_buffer(0, "#b".to_string(), Kind::Channel);
+        let dm = app.new_buffer(0, "bob".to_string(), Kind::Query);
+        app.switch_to(chan);
+
+        // We speak: working, and chatter elsewhere doesn't end it.
+        app.note_sent(chan);
+        assert_eq!(app.herdr_reports(), ["working"]);
+        app.note_message(0, other, "carol");
+        assert!(app.herdr_reports().is_empty());
+
+        // A DM meanwhile needs us first; reading it resumes the wait.
+        app.note_message(0, dm, "bob");
+        assert_eq!(app.herdr_reports(), ["blocked"]);
+        app.switch_to(dm);
+        assert_eq!(app.herdr_reports(), ["working"]);
+
+        // A reply where we spoke ends the turn.
+        app.note_message(0, chan, "alice");
+        assert_eq!(app.herdr_reports(), ["done"]);
+        assert!(app.herdr_reports().is_empty());
+        assert!(!app.buffers[chan].awaiting_reply);
+    }
+
+    #[test]
+    fn herdr_dm_blocks_until_visited() {
+        let mut app = app_without_servers();
+        app.config.ui.herdr_status = true;
+        let chan = app.new_buffer(0, "#a".to_string(), Kind::Channel);
+        let dm = app.new_buffer(0, "bob".to_string(), Kind::Query);
+        app.switch_to(chan);
+        assert!(app.herdr_reports().is_empty());
+
+        // A channel message: a finished turn.
+        app.note_message(0, chan, "alice");
+        assert_eq!(app.herdr_reports(), ["working", "done"]);
+
+        // A DM elsewhere: blocked, and it stays blocked through more chatter.
+        app.note_message(0, dm, "bob");
+        assert_eq!(app.herdr_reports(), ["blocked"]);
+        app.note_message(0, chan, "alice");
+        assert!(app.herdr_reports().is_empty());
+
+        // Visiting the DM clears it.
+        app.switch_to(dm);
+        assert_eq!(app.herdr_reports(), ["idle"]);
+
+        // A DM in the buffer we are viewing is just a message.
+        app.note_message(0, dm, "bob");
+        assert_eq!(app.herdr_reports(), ["working", "done"]);
     }
 
     #[test]
