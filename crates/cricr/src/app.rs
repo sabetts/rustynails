@@ -97,9 +97,6 @@ pub struct ServerState {
     pub name: String,
     pub handle: ClientHandle,
     pub our_nick: String,
-    /// Nicks this client has used on this server, so our own JOIN lines in the
-    /// scrollback are recognized even after a nick change.
-    our_nicks: Vec<String>,
     pub connected: bool,
     pub buffer: usize,
     /// Template used to (re)spawn the connection (channels are refreshed from
@@ -748,7 +745,6 @@ impl App {
                         name: server.name.clone(),
                         handle,
                         our_nick: our_nick.clone(),
-                        our_nicks: vec![our_nick],
                         connected: false,
                         buffer: buf,
                         client_config,
@@ -987,16 +983,6 @@ impl App {
             .get(server)
             .map(|s| s.our_nick.clone())
             .unwrap_or_default()
-    }
-
-    /// Remember `nick` as one this client used on `server`, so scrollback
-    /// navigation recognizes our own JOIN lines after a nick change.
-    fn remember_our_nick(&mut self, server: usize, nick: &str) {
-        if let Some(state) = self.servers.get_mut(server) {
-            if !state.our_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick)) {
-                state.our_nicks.push(nick.to_string());
-            }
-        }
     }
 
     fn find_buffer(&self, server: usize, target: &str, kind: Kind) -> Option<usize> {
@@ -2010,8 +1996,8 @@ impl App {
                 KeyCode::Char('0') => self.delete_active_window(),
                 KeyCode::Char('1') => self.delete_other_windows(),
                 KeyCode::Char('o') => self.other_window(),
-                KeyCode::Char('[') => self.goto_nav_marker(false),
-                KeyCode::Char(']') => self.goto_nav_marker(true),
+                KeyCode::Char('[') => self.goto_month_marker(false),
+                KeyCode::Char(']') => self.goto_month_marker(true),
                 KeyCode::Char('4') => self.start_prefix(Prefix::CtrlX4, "C-x 4-"),
                 KeyCode::Char('b') => self.start_switch_buffer(),
                 KeyCode::Char('k') => self.start_kill_buffer(),
@@ -2219,52 +2205,25 @@ impl App {
         }
     }
 
-    /// Whether `row` is a navigation marker for the buffer: our own JOIN in a
-    /// channel, or the start of a connection attempt in a server buffer.
-    fn is_nav_marker(&self, buf: usize, row: usize) -> bool {
-        match self.buffers[buf].kind {
-            Kind::Channel => self.is_our_join(buf, row),
-            Kind::Server => self.is_connection_start(buf, row),
-            _ => false,
+    /// Whether `row` is a month date separator (`--- <Mon YYYY> ---...`).
+    fn is_month_marker(&self, buf: usize, row: usize) -> bool {
+        if !matches!(self.buffers[buf].kind, Kind::Channel | Kind::Query) {
+            return false;
         }
+        let line = self.buffers[buf].buffer.line(row);
+        line.no_wrap && line.text().starts_with("--- ")
     }
 
-    fn is_our_join(&self, buf: usize, row: usize) -> bool {
-        let Some(state) = self.servers.get(self.buffers[buf].server) else {
-            return false;
-        };
-        let Some(source) = self.buffers[buf].buffer.line(row).source.as_deref() else {
-            return false;
-        };
-        let Some(rest) = source.strip_prefix("*** ") else {
-            return false;
-        };
-        let Some(nick) = rest.strip_suffix(" JOIN") else {
-            return false;
-        };
-        state.our_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick))
-    }
-
-    fn is_connection_start(&self, buf: usize, row: usize) -> bool {
-        self.buffers[buf]
-            .buffer
-            .line(row)
-            .source
-            .as_deref()
-            .is_some_and(|s| s.starts_with("*** Connecting to "))
-    }
-
-    /// `C-x [ / C-x ]`: move to the previous/next join (channel buffers) or
-    /// connection start (server buffers). With no marker in that direction,
-    /// move to the start/end of the buffer.
-    fn goto_nav_marker(&mut self, forward: bool) {
+    /// `C-x [ / C-x ]`: move to the previous/next month separator. With no
+    /// marker in that direction, move to the start/end of the buffer.
+    fn goto_month_marker(&mut self, forward: bool) {
         let i = self.current;
         let cur = self.buffers[i].buffer.point().row;
         let last = self.buffers[i].buffer.last_row();
         let target = if forward {
-            (cur + 1..=last).find(|&row| self.is_nav_marker(i, row))
+            (cur + 1..=last).find(|&row| self.is_month_marker(i, row))
         } else {
-            (0..cur).rev().find(|&row| self.is_nav_marker(i, row))
+            (0..cur).rev().find(|&row| self.is_month_marker(i, row))
         };
         match target {
             Some(row) => self.buffers[i].buffer.set_point(Pos::new(row, 0)),
@@ -4243,7 +4202,6 @@ impl App {
             }
             Event::Registered { nick } => {
                 self.servers[server].our_nick = nick.clone();
-                self.remember_our_nick(server, &nick);
                 let idx = self.servers[server].buffer;
                 let line = self.system_line(idx, &format!("Registered as {nick}"));
                 self.push_line(idx, line);
@@ -4378,7 +4336,6 @@ impl App {
                 let ours = same_nick(&old, &self.our_nick(server));
                 if ours {
                     self.servers[server].our_nick = new.clone();
-                    self.remember_our_nick(server, &new);
                 }
                 for idx in 0..self.buffers.len() {
                     if self.buffers[idx].server == server {
@@ -4936,7 +4893,7 @@ fn help_lines() -> Vec<String> {
         "  C-a / C-e      beginning / end of line",
         "  M-< / M->      beginning / end of buffer",
         "  C-v / M-v      scroll up / down a screen",
-        "  C-x [ / C-x ]  previous / next join (server: connection start)",
+        "  C-x [ / C-x ]  previous / next month",
         "  C-l            recenter (middle / top / bottom)",
         "  C-s / C-r      incremental search forward / backward",
         "  C-s C-s        repeat the last search",
@@ -5747,78 +5704,55 @@ mod tests {
         assert_eq!(app.current().buffer.point().row, bottom);
     }
 
-    fn join_line(nick: &str) -> Line {
-        let source = format!("*** {nick} JOIN");
-        Line::plain(source.clone()).with_source(source)
-    }
-
-    #[tokio::test]
-    async fn c_x_bracket_jumps_between_our_joins() {
+    #[test]
+    fn c_x_bracket_jumps_between_month_separators() {
         use crossterm::event::{KeyCode, KeyModifiers};
-        let mut app = app_with_unreachable_server();
+        let mut app = app_without_servers();
         let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
-        app.push_line(ch, join_line("nick"));
-        app.push_line(ch, Line::plain("hello"));
-        app.push_line(ch, join_line("someone"));
-        app.push_line(ch, Line::plain("middle"));
-        app.push_line(ch, join_line("nick"));
-        app.push_line(ch, Line::plain("tail"));
+        push_history_line(&mut app, ch, "apr", ts(2026, 4, 10));
+        push_history_line(&mut app, ch, "may", ts(2026, 5, 2));
+        push_history_line(&mut app, ch, "jun", ts(2026, 6, 3));
         app.switch_to(ch);
-        app.current_mut().buffer.set_point(Pos::new(1, 0));
-
-        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
-        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
-        assert_eq!(
-            app.current().buffer.point().row,
-            4,
-            "next join skips another user's join"
-        );
-
-        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
-        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
-        assert_eq!(app.current().buffer.point().row, 0);
-
-        // No earlier join: fall back to the start of the buffer.
-        app.current_mut().buffer.set_point(Pos::new(3, 0));
-        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
-        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
-        assert_eq!(app.current().buffer.point().row, 0);
-    }
-
-    #[tokio::test]
-    async fn c_x_bracket_jumps_between_connection_starts() {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        let mut app = app_with_unreachable_server();
-        let srv = app.servers[0].buffer;
-        let start = |name: &str| {
-            let source = format!("*** Connecting to {name}...");
-            Line::plain(source.clone()).with_source(source)
+        let row_of = |app: &App, needle: &str| {
+            (0..app.buffers[ch].buffer.len())
+                .find(|&r| app.buffers[ch].buffer.line(r).text().starts_with(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
         };
-        app.push_line(srv, start("a"));
-        app.push_line(
-            srv,
-            Line::plain("*** Connected").with_source("*** Connected"),
-        );
-        app.push_line(
-            srv,
-            Line::plain("*** Reconnecting to a in 1s (attempt 1)")
-                .with_source("*** Reconnecting to a in 1s (attempt 1)"),
-        );
-        app.push_line(srv, start("b"));
-        app.switch_to(srv);
+        let may = row_of(&app, "--- May 2026");
+        let jun = row_of(&app, "--- Jun 2026");
+        assert!(may > 0 && jun > may, "separators in order");
+
         app.current_mut().buffer.set_point(Pos::new(0, 0));
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point().row, may, "next month");
 
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
-        assert_eq!(
-            app.current().buffer.point().row,
-            3,
-            "only connecting lines are markers"
-        );
+        assert_eq!(app.current().buffer.point().row, jun, "next month again");
+
+        // No later month: fall back to the end of the buffer.
+        let last = app.current().buffer.last_row();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point().row, last);
 
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
-        assert_eq!(app.current().buffer.point().row, 0);
+        assert_eq!(app.current().buffer.point().row, jun, "previous month");
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(
+            app.current().buffer.point().row,
+            may,
+            "previous month again"
+        );
+
+        // No earlier month: fall back to the start of the buffer.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point(), Pos::new(0, 0));
     }
 
     #[test]
