@@ -24,6 +24,7 @@ use emacs::buffer::{extract_url, Buffer, Color, Line, Pos, Span, Style};
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
+use emacs::kmacro::Kmacro;
 use emacs::search::{Search, SearchDirection};
 use emacs::spell::{Checker, SpellSession};
 use emacs::state::{Dabbrev, LastCommand};
@@ -621,6 +622,10 @@ pub struct App {
     prefix: Prefix,
     /// A numeric argument being built (Emacs universal argument), if any.
     numeric_arg: Option<ArgState>,
+    /// A numeric argument carried across a `C-x` prefix (`C-u 3 C-x e`).
+    prefix_arg: Option<ArgState>,
+    /// The keyboard macro being recorded or replayed (`C-x (`, `C-x e`).
+    kmacro: Kmacro,
     /// A pending prefix key hint (`C-c-`), shown after an idle delay the way
     /// Emacs's `echo-keystrokes` does.
     prefix_echo: Option<(String, Instant)>,
@@ -698,6 +703,8 @@ impl App {
             in_next_active: false,
             prefix: Prefix::None,
             numeric_arg: None,
+            prefix_arg: None,
+            kmacro: Kmacro::default(),
             prefix_echo: None,
             echo_immediate: false,
             quoted: false,
@@ -1780,6 +1787,25 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // `C-g` aborts an in-progress macro definition: the partial macro is
+        // discarded and the previous one restored. A quoted C-g (`C-q C-g`)
+        // is ordinary macro input.
+        let aborting_recording = self.kmacro.is_recording()
+            && !self.kmacro.is_executing()
+            && !self.quoted
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('g');
+        if aborting_recording {
+            self.kmacro.abort();
+        } else {
+            self.kmacro.record(key);
+        }
+        // After `C-x e`, a plain `e` repeats the macro.
+        if !aborting_recording && self.kmacro.repeat_matches(&key) {
+            self.run_macro(1);
+            return;
+        }
+        self.kmacro.disarm_repeat();
         // Any command other than C-l breaks the recenter cycle.
         let is_recenter = key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l'));
@@ -1865,7 +1891,9 @@ impl App {
         }
 
         if ctrl && key.code == KeyCode::Char('x') {
-            self.numeric_arg = None;
+            // Carry a numeric argument across the prefix (`C-u 3 C-x e`) while
+            // keeping it out of reach of digit subcommands like `C-x 2`.
+            self.prefix_arg = self.numeric_arg.take();
             self.start_prefix(Prefix::CtrlX, "C-x-");
             return;
         }
@@ -1969,6 +1997,7 @@ impl App {
     fn handle_prefix(&mut self, key: crossterm::event::KeyEvent, ctrl: bool) {
         use crossterm::event::KeyCode;
         let prefix = std::mem::take(&mut self.prefix);
+        let arg = self.prefix_arg.take();
         self.message = None;
         // A prefix sequence is not a recenter, even when it ends in C-l.
         self.recenter_pos = None;
@@ -1987,6 +2016,11 @@ impl App {
                 KeyCode::Char('b') => self.start_switch_buffer(),
                 KeyCode::Char('k') => self.start_kill_buffer(),
                 KeyCode::Char('x') if ctrl => self.exchange_point_and_mark(),
+                KeyCode::Char('(') => self.start_macro_recording(),
+                KeyCode::Char(')') => self.end_macro_recording(),
+                KeyCode::Char('e') => {
+                    self.call_macro(arg.map(ArgState::value).unwrap_or(1));
+                }
                 KeyCode::Char('g') if ctrl => self.message = Some("Quit".to_string()),
                 _ => self.undefined("C-x", key),
             },
@@ -2049,6 +2083,80 @@ impl App {
                 KeyCode::Char('g') if ctrl => self.message = Some("Quit".to_string()),
                 _ => self.undefined("C-h", key),
             },
+        }
+    }
+
+    // ---- keyboard macros ---------------------------------------------------
+
+    /// `C-x (`: start recording a keyboard macro.
+    fn start_macro_recording(&mut self) {
+        if self.kmacro.is_executing() {
+            return;
+        }
+        if self.kmacro.is_recording() {
+            self.message = Some("Already defining keyboard macro".to_string());
+            return;
+        }
+        self.kmacro.start();
+        self.message = Some("Defining keyboard macro...".to_string());
+    }
+
+    /// `C-x )`: finish the current definition.
+    fn end_macro_recording(&mut self) {
+        if !self.kmacro.is_recording() {
+            self.message = Some("Not defining a keyboard macro".to_string());
+            return;
+        }
+        self.kmacro.stop(crossterm::event::KeyCode::Char(')'));
+        self.message = Some(if self.kmacro.is_empty() {
+            "Ignore empty macro".to_string()
+        } else {
+            "Keyboard macro defined".to_string()
+        });
+    }
+
+    /// `C-x e`: execute the last macro, ending a definition first if needed.
+    fn call_macro(&mut self, count: i32) {
+        if self.kmacro.is_executing() {
+            return;
+        }
+        if self.kmacro.is_recording() {
+            self.kmacro.stop(crossterm::event::KeyCode::Char('e'));
+        }
+        if self.kmacro.is_empty() {
+            self.kmacro.disarm_repeat();
+            self.message = Some("No keyboard macro defined".to_string());
+            return;
+        }
+        self.run_macro(count);
+    }
+
+    /// Replay the last macro `count` times (at least once).
+    fn run_macro(&mut self, count: i32) {
+        let Some(keys) = self.kmacro.begin_execution() else {
+            return;
+        };
+        let times = if count > 0 { count as usize } else { 1 };
+        let rapid_key = self.rapid_key;
+        self.rapid_key = false;
+        for _ in 0..times {
+            if self.should_quit {
+                break;
+            }
+            for key in &keys {
+                self.handle_key(*key);
+                if self.should_quit {
+                    break;
+                }
+            }
+        }
+        self.rapid_key = rapid_key;
+        self.kmacro.end_execution();
+        if !self.should_quit {
+            self.kmacro.arm_repeat();
+            if self.message.is_none() {
+                self.message = Some("(Type e to repeat macro)".to_string());
+            }
         }
     }
 
@@ -4861,6 +4969,12 @@ fn help_lines() -> Vec<String> {
         "  M-g 1-9 / 0    jump to window 1-9 / 10",
         "  mouse          click focuses; drag a divider; wheel scrolls that window",
         "",
+        "Keyboard macros",
+        "  C-x (          start defining a keyboard macro",
+        "  C-x )          end the definition",
+        "  C-x e          execute the last macro; e repeats it",
+        "  C-u 3 C-x e    execute it three times",
+        "",
         "IRC commands",
         "  C-c C-n        /names",
         "  C-c C-t        set the channel topic",
@@ -5416,6 +5530,106 @@ mod tests {
         press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
         assert!(!app.search.active);
         assert_eq!(app.message.as_deref(), Some("Quit"));
+    }
+
+    #[test]
+    fn keyboard_macros_record_replay_and_repeat() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let before = app.current().buffer.line_text(0).len();
+
+        // C-x ( ab C-x )
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        for c in "ab".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(')'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 2);
+
+        // C-x e runs it once; plain e repeats twice more.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 4);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 8);
+    }
+
+    #[test]
+    fn keyboard_macro_honors_a_numeric_argument() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(')'), KeyModifiers::NONE);
+        let before = app.current().buffer.line_text(0).len();
+
+        // C-u 3 C-x e runs the macro three times.
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 3);
+    }
+
+    #[test]
+    fn c_x_e_ends_and_calls_an_in_progress_definition() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let before = app.current().buffer.line_text(0).len();
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+
+        // One 'z' while defining, one from the call.
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 2);
+        assert!(!app.kmacro.is_recording());
+    }
+
+    #[test]
+    fn c_g_aborts_the_definition_and_restores_the_previous_macro() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+
+        // Define a macro that inserts "a".
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(')'), KeyModifiers::NONE);
+
+        // Start a second macro, type "b", then abort with C-g.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(!app.kmacro.is_recording());
+        assert_eq!(app.message.as_deref(), Some("Quit"));
+
+        // The previous macro (insert "a") is restored, not the partial one.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert!(app.current().buffer.line_text(0).starts_with("abaa"));
+    }
+
+    #[test]
+    fn quoted_c_g_does_not_abort_recording() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('('), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(app.kmacro.is_recording());
     }
 
     #[test]

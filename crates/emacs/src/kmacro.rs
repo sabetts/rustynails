@@ -219,14 +219,8 @@ mod tests {
         define(&mut m);
         m.arm_repeat();
         assert!(m.repeat_matches(&key(KeyCode::Char('e'))));
-        assert!(!m.repeat_matches(&KeyEvent::new(
-            KeyCode::Char('e'),
-            KeyModifiers::CONTROL
-        )));
-        assert!(!m.repeat_matches(&KeyEvent::new(
-            KeyCode::Char('e'),
-            KeyModifiers::ALT
-        )));
+        assert!(!m.repeat_matches(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)));
+        assert!(!m.repeat_matches(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT)));
         m.disarm_repeat();
         assert!(!m.repeat_matches(&key(KeyCode::Char('e'))));
     }
