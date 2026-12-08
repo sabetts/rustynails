@@ -11,6 +11,7 @@ pub mod edit;
 pub mod input;
 pub mod isearch;
 pub mod keymap;
+pub mod kmacro;
 pub mod kill;
 pub mod killring;
 pub mod paste;
