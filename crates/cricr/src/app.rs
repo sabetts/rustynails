@@ -96,6 +96,9 @@ pub struct ServerState {
     pub name: String,
     pub handle: ClientHandle,
     pub our_nick: String,
+    /// Nicks this client has used on this server, so our own JOIN lines in the
+    /// scrollback are recognized even after a nick change.
+    our_nicks: Vec<String>,
     pub connected: bool,
     pub buffer: usize,
     /// Template used to (re)spawn the connection (channels are refreshed from
@@ -730,13 +733,15 @@ impl App {
                     let buf = self.new_buffer(index, server.name.clone(), Kind::Server);
                     let channels = client_config.channels.iter().cloned().collect();
                     let handle = self.spawn_client_events(index, client_config.clone());
+                    let our_nick = server
+                        .nick
+                        .clone()
+                        .unwrap_or_else(|| self.config.defaults.nick.clone());
                     self.servers.push(ServerState {
                         name: server.name.clone(),
                         handle,
-                        our_nick: server
-                            .nick
-                            .clone()
-                            .unwrap_or_else(|| self.config.defaults.nick.clone()),
+                        our_nick: our_nick.clone(),
+                        our_nicks: vec![our_nick],
                         connected: false,
                         buffer: buf,
                         client_config,
@@ -975,6 +980,16 @@ impl App {
             .get(server)
             .map(|s| s.our_nick.clone())
             .unwrap_or_default()
+    }
+
+    /// Remember `nick` as one this client used on `server`, so scrollback
+    /// navigation recognizes our own JOIN lines after a nick change.
+    fn remember_our_nick(&mut self, server: usize, nick: &str) {
+        if let Some(state) = self.servers.get_mut(server) {
+            if !state.our_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick)) {
+                state.our_nicks.push(nick.to_string());
+            }
+        }
     }
 
     fn find_buffer(&self, server: usize, target: &str, kind: Kind) -> Option<usize> {
@@ -1966,6 +1981,8 @@ impl App {
                 KeyCode::Char('0') => self.delete_active_window(),
                 KeyCode::Char('1') => self.delete_other_windows(),
                 KeyCode::Char('o') => self.other_window(),
+                KeyCode::Char('[') => self.goto_nav_marker(false),
+                KeyCode::Char(']') => self.goto_nav_marker(true),
                 KeyCode::Char('4') => self.start_prefix(Prefix::CtrlX4, "C-x 4-"),
                 KeyCode::Char('b') => self.start_switch_buffer(),
                 KeyCode::Char('k') => self.start_kill_buffer(),
@@ -2091,6 +2108,60 @@ impl App {
                 self.buffers[i].buffer.set_point(Pos::new(row, 0));
             }
             None => self.buffers[i].buffer.end_of_buffer(),
+        }
+    }
+
+    /// Whether `row` is a navigation marker for the buffer: our own JOIN in a
+    /// channel, or the start of a connection attempt in a server buffer.
+    fn is_nav_marker(&self, buf: usize, row: usize) -> bool {
+        match self.buffers[buf].kind {
+            Kind::Channel => self.is_our_join(buf, row),
+            Kind::Server => self.is_connection_start(buf, row),
+            _ => false,
+        }
+    }
+
+    fn is_our_join(&self, buf: usize, row: usize) -> bool {
+        let Some(state) = self.servers.get(self.buffers[buf].server) else {
+            return false;
+        };
+        let Some(source) = self.buffers[buf].buffer.line(row).source.as_deref() else {
+            return false;
+        };
+        let Some(rest) = source.strip_prefix("*** ") else {
+            return false;
+        };
+        let Some(nick) = rest.strip_suffix(" JOIN") else {
+            return false;
+        };
+        state.our_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick))
+    }
+
+    fn is_connection_start(&self, buf: usize, row: usize) -> bool {
+        self.buffers[buf]
+            .buffer
+            .line(row)
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("*** Connecting to "))
+    }
+
+    /// `C-x [ / C-x ]`: move to the previous/next join (channel buffers) or
+    /// connection start (server buffers). With no marker in that direction,
+    /// move to the start/end of the buffer.
+    fn goto_nav_marker(&mut self, forward: bool) {
+        let i = self.current;
+        let cur = self.buffers[i].buffer.point().row;
+        let last = self.buffers[i].buffer.last_row();
+        let target = if forward {
+            (cur + 1..=last).find(|&row| self.is_nav_marker(i, row))
+        } else {
+            (0..cur).rev().find(|&row| self.is_nav_marker(i, row))
+        };
+        match target {
+            Some(row) => self.buffers[i].buffer.set_point(Pos::new(row, 0)),
+            None if forward => self.buffers[i].buffer.end_of_buffer(),
+            None => self.buffers[i].buffer.beginning_of_buffer(),
         }
     }
 
@@ -4064,6 +4135,7 @@ impl App {
             }
             Event::Registered { nick } => {
                 self.servers[server].our_nick = nick.clone();
+                self.remember_our_nick(server, &nick);
                 let idx = self.servers[server].buffer;
                 let line = self.system_line(idx, &format!("Registered as {nick}"));
                 self.push_line(idx, line);
@@ -4198,6 +4270,7 @@ impl App {
                 let ours = old == self.our_nick(server);
                 if ours {
                     self.servers[server].our_nick = new.clone();
+                    self.remember_our_nick(server, &new);
                 }
                 for idx in 0..self.buffers.len() {
                     if self.buffers[idx].server == server {
@@ -4742,6 +4815,7 @@ fn help_lines() -> Vec<String> {
         "  C-a / C-e      beginning / end of line",
         "  M-< / M->      beginning / end of buffer",
         "  C-v / M-v      scroll up / down a screen",
+        "  C-x [ / C-x ]  previous / next join (server: connection start)",
         "  C-l            recenter (middle / top / bottom)",
         "  C-s / C-r      incremental search forward / backward",
         "  C-s C-s        repeat the last search",
@@ -5444,6 +5518,103 @@ mod tests {
         assert_eq!(app.current().buffer.point().row, bottom - 8);
         app.perform(Action::PageDown);
         assert_eq!(app.current().buffer.point().row, bottom);
+    }
+
+    fn join_line(nick: &str) -> Line {
+        let source = format!("*** {nick} JOIN");
+        Line::plain(source.clone()).with_source(source)
+    }
+
+    #[tokio::test]
+    async fn c_x_bracket_jumps_between_our_joins() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_with_unreachable_server();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.push_line(ch, join_line("nick"));
+        app.push_line(ch, Line::plain("hello"));
+        app.push_line(ch, join_line("someone"));
+        app.push_line(ch, Line::plain("middle"));
+        app.push_line(ch, join_line("nick"));
+        app.push_line(ch, Line::plain("tail"));
+        app.switch_to(ch);
+        app.current_mut().buffer.set_point(Pos::new(1, 0));
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(
+            app.current().buffer.point().row,
+            4,
+            "next join skips another user's join"
+        );
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point().row, 0);
+
+        // No earlier join: fall back to the start of the buffer.
+        app.current_mut().buffer.set_point(Pos::new(3, 0));
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point().row, 0);
+    }
+
+    #[tokio::test]
+    async fn c_x_bracket_jumps_between_connection_starts() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_with_unreachable_server();
+        let srv = app.servers[0].buffer;
+        let start = |name: &str| {
+            let source = format!("*** Connecting to {name}...");
+            Line::plain(source.clone()).with_source(source)
+        };
+        app.push_line(srv, start("a"));
+        app.push_line(
+            srv,
+            Line::plain("*** Connected").with_source("*** Connected"),
+        );
+        app.push_line(
+            srv,
+            Line::plain("*** Reconnecting to a in 1s (attempt 1)")
+                .with_source("*** Reconnecting to a in 1s (attempt 1)"),
+        );
+        app.push_line(srv, start("b"));
+        app.switch_to(srv);
+        app.current_mut().buffer.set_point(Pos::new(0, 0));
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(
+            app.current().buffer.point().row,
+            3,
+            "only connecting lines are markers"
+        );
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point().row, 0);
+    }
+
+    #[test]
+    fn c_x_bracket_falls_back_to_buffer_ends() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = app_without_servers();
+        let q = app.new_buffer(0, "someone".to_string(), Kind::Query);
+        for i in 0..10 {
+            app.push_line(q, Line::plain(format!("line {i}")));
+        }
+        app.switch_to(q);
+        app.current_mut().buffer.set_point(Pos::new(4, 0));
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(
+            app.current().buffer.point().row,
+            app.current().buffer.last_row()
+        );
+
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.current().buffer.point(), Pos::new(0, 0));
     }
 
     #[test]
