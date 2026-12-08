@@ -26,6 +26,7 @@ use emacs::buffer::{Buffer, Color, Line, Pos, Style};
 use emacs::input::History;
 use emacs::keymap::{self, Action};
 use emacs::kill::{KillOutcome, KillState};
+use emacs::kmacro::Kmacro;
 use emacs::prompt::{visible_candidates, PROMPT_CANDIDATE_ROWS};
 use emacs::search::{Search, SearchDirection};
 use emacs::spell::{Checker, SpellSession};
@@ -643,6 +644,10 @@ pub struct App {
     /// Pending `M-w` indication: (position to restore, deadline).
     copy_flash: Option<(Pos, Instant)>,
     numeric_arg: Option<ArgState>,
+    /// A numeric argument carried across a `C-x` prefix (`C-u 3 C-x e`).
+    prefix_arg: Option<ArgState>,
+    /// The keyboard macro being recorded or replayed (`C-x (`, `C-x e`).
+    kmacro: Kmacro,
     quoted: bool,
     last_command: LastCommand,
     dabbrev: Option<Dabbrev>,
@@ -715,6 +720,8 @@ impl App {
             confirm_flash: None,
             copy_flash: None,
             numeric_arg: None,
+            prefix_arg: None,
+            kmacro: Kmacro::default(),
             quoted: false,
             last_command: LastCommand::Other,
             dabbrev: None,
@@ -3357,6 +3364,25 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // `C-g` aborts an in-progress macro definition: the partial macro is
+        // discarded and the previous one restored. A quoted C-g (`C-q C-g`)
+        // is ordinary macro input.
+        let aborting_recording = self.kmacro.is_recording()
+            && !self.kmacro.is_executing()
+            && !self.quoted
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('g');
+        if aborting_recording {
+            self.kmacro.abort();
+        } else {
+            self.kmacro.record(key);
+        }
+        // After `C-x e`, a plain `e` repeats the macro.
+        if !aborting_recording && self.kmacro.repeat_matches(&key) {
+            self.run_macro(1);
+            return;
+        }
+        self.kmacro.disarm_repeat();
         // Typing during an invalid-answer message resumes the question and
         // feeds this key to it, so the first keystroke is not lost.
         if self.confirm_flash.is_some() {
@@ -3436,7 +3462,9 @@ impl App {
         }
 
         if ctrl && key.code == KeyCode::Char('x') {
-            self.numeric_arg = None;
+            // Carry a numeric argument across the prefix (`C-u 3 C-x e`) while
+            // keeping it out of reach of digit subcommands like `C-x 2`.
+            self.prefix_arg = self.numeric_arg.take();
             self.start_prefix(Prefix::CtrlX, "C-x-");
             return;
         }
@@ -3571,6 +3599,7 @@ impl App {
     fn handle_prefix(&mut self, key: KeyEvent, ctrl: bool) {
         use crossterm::event::{KeyCode, KeyModifiers};
         let prefix = std::mem::take(&mut self.prefix);
+        let arg = self.prefix_arg.take();
         self.message = None;
         match prefix {
             Prefix::None => {}
@@ -3589,6 +3618,11 @@ impl App {
                 KeyCode::Char('f') if ctrl => self.start_find_file(false, false),
                 KeyCode::Char('d') => self.start_find_file(true, false),
                 KeyCode::Char('q') if self.current().kind == Kind::Dired => self.wdired_toggle(),
+                KeyCode::Char('(') => self.start_macro_recording(),
+                KeyCode::Char(')') => self.end_macro_recording(),
+                KeyCode::Char('e') => {
+                    self.call_macro(arg.map(ArgState::value).unwrap_or(1));
+                }
                 KeyCode::Char('g') if ctrl => {}
                 _ => self.undefined("C-x", key),
             },
@@ -3639,6 +3673,77 @@ impl App {
                 KeyCode::Char('.') => self.start_mark_extension(),
                 _ => self.undefined("*", key),
             },
+        }
+    }
+
+    // ---- keyboard macros ---------------------------------------------------
+
+    /// `C-x (`: start recording a keyboard macro.
+    fn start_macro_recording(&mut self) {
+        if self.kmacro.is_executing() {
+            return;
+        }
+        if self.kmacro.is_recording() {
+            self.message = Some("Already defining keyboard macro".to_string());
+            return;
+        }
+        self.kmacro.start();
+        self.message = Some("Defining keyboard macro...".to_string());
+    }
+
+    /// `C-x )`: finish the current definition.
+    fn end_macro_recording(&mut self) {
+        if !self.kmacro.is_recording() {
+            self.message = Some("Not defining a keyboard macro".to_string());
+            return;
+        }
+        self.kmacro.stop(crossterm::event::KeyCode::Char(')'));
+        self.message = Some(if self.kmacro.is_empty() {
+            "Ignore empty macro".to_string()
+        } else {
+            "Keyboard macro defined".to_string()
+        });
+    }
+
+    /// `C-x e`: execute the last macro, ending a definition first if needed.
+    fn call_macro(&mut self, count: i32) {
+        if self.kmacro.is_executing() {
+            return;
+        }
+        if self.kmacro.is_recording() {
+            self.kmacro.stop(crossterm::event::KeyCode::Char('e'));
+        }
+        if self.kmacro.is_empty() {
+            self.kmacro.disarm_repeat();
+            self.message = Some("No keyboard macro defined".to_string());
+            return;
+        }
+        self.run_macro(count);
+    }
+
+    /// Replay the last macro `count` times (at least once).
+    fn run_macro(&mut self, count: i32) {
+        let Some(keys) = self.kmacro.begin_execution() else {
+            return;
+        };
+        let times = if count > 0 { count as usize } else { 1 };
+        for _ in 0..times {
+            if self.should_quit {
+                break;
+            }
+            for key in &keys {
+                self.handle_key(*key);
+                if self.should_quit {
+                    break;
+                }
+            }
+        }
+        self.kmacro.end_execution();
+        if !self.should_quit {
+            self.kmacro.arm_repeat();
+            if self.message.is_none() {
+                self.message = Some("(Type e to repeat macro)".to_string());
+            }
         }
     }
 
@@ -6586,6 +6691,12 @@ fn help_lines() -> Vec<String> {
         "  M-g M-p/M-n    move focus up / down",
         "  M-g 1-9 / 0    jump to window 1-9 / 10",
         "",
+        "Keyboard macros",
+        "  C-x (          start defining a keyboard macro",
+        "  C-x )          end the definition",
+        "  C-x e          execute the last macro; e repeats it",
+        "  C-u 3 C-x e    execute it three times",
+        "",
         "Help",
         "  C-h b          describe bindings (this buffer)",
         "  C-h e          show recent echo-area messages (*Messages*)",
@@ -6661,6 +6772,12 @@ mod tests {
     fn ctrl_h(app: &mut App, c: char) {
         ctrl(app, 'h');
         press(app, c);
+    }
+
+    fn focus_scratch(app: &mut App) {
+        if let Some(i) = app.buffers.iter().position(|b| b.kind == Kind::Scratch) {
+            app.switch_to(i);
+        }
     }
 
     fn open_buffer_menu(app: &mut App) {
@@ -7564,6 +7681,117 @@ mod tests {
 
         assert_eq!(app.current().kind, Kind::Dired);
         assert_eq!(app.current().buffer.point(), saved);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keyboard_macros_record_replay_and_repeat() {
+        let mut app = App::new(Config::default());
+        focus_scratch(&mut app);
+        let before = app.current().buffer.line_text(0).len();
+
+        ctrl_x(&mut app, '(');
+        type_text(&mut app, "ab");
+        ctrl_x(&mut app, ')');
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 2);
+
+        ctrl_x(&mut app, 'e');
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 4);
+        press(&mut app, 'e');
+        press(&mut app, 'e');
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 8);
+    }
+
+    #[test]
+    fn keyboard_macro_honors_a_numeric_argument() {
+        let mut app = App::new(Config::default());
+        focus_scratch(&mut app);
+
+        ctrl_x(&mut app, '(');
+        press(&mut app, 'x');
+        ctrl_x(&mut app, ')');
+        let before = app.current().buffer.line_text(0).len();
+
+        ctrl(&mut app, 'u');
+        press(&mut app, '3');
+        ctrl_x(&mut app, 'e');
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 3);
+    }
+
+    #[test]
+    fn c_x_e_ends_and_calls_an_in_progress_definition() {
+        let mut app = App::new(Config::default());
+        focus_scratch(&mut app);
+        let before = app.current().buffer.line_text(0).len();
+
+        ctrl_x(&mut app, '(');
+        press(&mut app, 'z');
+        ctrl_x(&mut app, 'e');
+
+        assert_eq!(app.current().buffer.line_text(0).len(), before + 2);
+        assert!(!app.kmacro.is_recording());
+    }
+
+    #[test]
+    fn c_g_aborts_the_definition_and_restores_the_previous_macro() {
+        let mut app = App::new(Config::default());
+        focus_scratch(&mut app);
+
+        ctrl_x(&mut app, '(');
+        press(&mut app, 'a');
+        ctrl_x(&mut app, ')');
+
+        ctrl_x(&mut app, '(');
+        press(&mut app, 'b');
+        ctrl(&mut app, 'g');
+        assert!(!app.kmacro.is_recording());
+
+        ctrl_x(&mut app, 'e');
+        press(&mut app, 'e');
+        assert!(app.current().buffer.line_text(0).starts_with("abaa"));
+    }
+
+    #[test]
+    fn quoted_c_g_does_not_abort_recording() {
+        let mut app = App::new(Config::default());
+        focus_scratch(&mut app);
+        ctrl_x(&mut app, '(');
+        ctrl(&mut app, 'q');
+        ctrl(&mut app, 'g');
+        assert!(app.kmacro.is_recording());
+    }
+
+    #[test]
+    fn keyboard_macro_repeats_in_dired_without_visiting() {
+        let dir = temp_dir("kmacro-dired");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(Config::default());
+        app.open_dired(dir.clone());
+        let first = app
+            .current()
+            .dired
+            .as_ref()
+            .unwrap()
+            .first_file_row()
+            .unwrap();
+        assert_eq!(app.current().buffer.point().row, first);
+
+        ctrl_x(&mut app, '(');
+        press(&mut app, 'n');
+        ctrl_x(&mut app, ')');
+        // The `n` moved once while it was being recorded.
+        assert_eq!(app.current().buffer.point().row, first + 1);
+
+        ctrl_x(&mut app, 'e');
+        assert_eq!(app.current().buffer.point().row, first + 2);
+
+        // `e` repeats the macro rather than visiting the file at point.
+        press(&mut app, 'e');
+        assert_eq!(app.current().buffer.point().row, first + 3);
+        assert_eq!(app.current().kind, Kind::Dired);
 
         std::fs::remove_dir_all(&dir).ok();
     }
