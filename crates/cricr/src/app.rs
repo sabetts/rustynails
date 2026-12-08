@@ -4325,7 +4325,7 @@ impl App {
                 self.push_line(idx, line);
                 // Our own /join should surface the new channel as activity,
                 // and marks it to be rejoined after a reconnect.
-                if nick == self.our_nick(server) {
+                if same_nick(&nick, &self.our_nick(server)) {
                     self.servers[server].channels.insert(channel);
                     self.bump_activity(idx, false);
                 }
@@ -4335,7 +4335,7 @@ impl App {
                 nick,
                 reason,
             } => {
-                if nick == self.our_nick(server) {
+                if same_nick(&nick, &self.our_nick(server)) {
                     self.servers[server].channels.remove(&channel);
                 }
                 // Do not recreate a channel buffer we've killed/parted.
@@ -4352,7 +4352,7 @@ impl App {
                 by,
                 reason,
             } => {
-                if nick == self.our_nick(server) {
+                if same_nick(&nick, &self.our_nick(server)) {
                     self.servers[server].channels.remove(&channel);
                 }
                 if let Some(idx) = self.find_buffer(server, &channel, Kind::Channel) {
@@ -4366,7 +4366,7 @@ impl App {
                 for idx in 0..self.buffers.len() {
                     if self.buffers[idx].kind == Kind::Channel
                         && self.buffers[idx].server == server
-                        && self.buffers[idx].nicks.iter().any(|n| n == &nick)
+                        && self.buffers[idx].nicks.iter().any(|n| same_nick(n, &nick))
                     {
                         self.remove_nick(idx, &nick);
                         let line = self.server_line(idx, Some(&nick), "QUIT", &reason);
@@ -4375,15 +4375,26 @@ impl App {
                 }
             }
             Event::Nick { old, new } => {
-                let ours = old == self.our_nick(server);
+                let ours = same_nick(&old, &self.our_nick(server));
                 if ours {
                     self.servers[server].our_nick = new.clone();
                     self.remember_our_nick(server, &new);
                 }
                 for idx in 0..self.buffers.len() {
                     if self.buffers[idx].server == server {
-                        if let Some(pos) = self.buffers[idx].nicks.iter().position(|n| n == &old) {
-                            self.buffers[idx].nicks[pos] = new.clone();
+                        if let Some(pos) = self.buffers[idx]
+                            .nicks
+                            .iter()
+                            .position(|n| same_nick(n, &old))
+                        {
+                            // Preserve channel-status prefixes (e.g. keep `@nick`).
+                            let entry = {
+                                let stored = &self.buffers[idx].nicks[pos];
+                                let bare = strip_prefixes(stored);
+                                let prefix = &stored[..stored.len() - bare.len()];
+                                format!("{prefix}{new}")
+                            };
+                            self.buffers[idx].nicks[pos] = entry;
                         }
                     }
                 }
@@ -4536,11 +4547,11 @@ impl App {
     }
 
     fn add_nick(&mut self, buf: usize, nick: &str) {
-        let bare = strip_prefixes(nick).to_string();
+        let bare = strip_prefixes(nick);
         let existing = self.buffers[buf]
             .nicks
             .iter()
-            .position(|n| strip_prefixes(n) == bare);
+            .position(|n| same_nick(n, bare));
         match existing {
             // Keep the more informative (prefixed) spelling, e.g. `@nick`.
             Some(pos) => {
@@ -4556,10 +4567,7 @@ impl App {
     }
 
     fn remove_nick(&mut self, buf: usize, nick: &str) {
-        let bare = strip_prefixes(nick).to_string();
-        self.buffers[buf]
-            .nicks
-            .retain(|n| strip_prefixes(n) != bare);
+        self.buffers[buf].nicks.retain(|n| !same_nick(n, nick));
     }
 
     // ---- loop --------------------------------------------------------------
@@ -4838,6 +4846,11 @@ fn is_channel(target: &str) -> bool {
 
 fn strip_prefixes(nick: &str) -> &str {
     nick.trim_start_matches(['@', '+', '%', '&', '~'])
+}
+
+/// Compare two nicks, ignoring channel-status prefixes and ASCII case.
+fn same_nick(a: &str, b: &str) -> bool {
+    strip_prefixes(a).eq_ignore_ascii_case(strip_prefixes(b))
 }
 
 fn action_body(text: &str) -> Option<&str> {
@@ -7497,6 +7510,53 @@ mod tests {
         assert_eq!(app.buffers[ch].nicks, vec!["@crictest"]);
         app.remove_nick(ch, "crictest");
         assert!(app.buffers[ch].nicks.is_empty());
+    }
+
+    #[test]
+    fn quit_for_prefixed_nick_is_shown() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.add_nick(ch, "@crictest");
+        app.handle_event(
+            0,
+            Event::Quit {
+                nick: "crictest".to_string(),
+                reason: "Quit: bye".to_string(),
+            },
+        );
+        assert!(buffer_text(&app, ch).iter().any(|l| l.contains("QUIT")));
+        assert!(app.buffers[ch].nicks.is_empty());
+    }
+
+    #[test]
+    fn quit_nick_match_is_case_insensitive() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.add_nick(ch, "CricTest");
+        app.handle_event(
+            0,
+            Event::Quit {
+                nick: "crictest".to_string(),
+                reason: "bye".to_string(),
+            },
+        );
+        assert!(buffer_text(&app, ch).iter().any(|l| l.contains("QUIT")));
+        assert!(app.buffers[ch].nicks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nick_change_preserves_status_prefix() {
+        let mut app = app_with_unreachable_server();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.add_nick(ch, "@crictest");
+        app.handle_event(
+            0,
+            Event::Nick {
+                old: "crictest".to_string(),
+                new: "newnick".to_string(),
+            },
+        );
+        assert_eq!(app.buffers[ch].nicks, vec!["@newnick"]);
     }
 
     #[test]
