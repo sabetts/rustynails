@@ -177,6 +177,11 @@ fn draw_buffer(
             app.spell_highlight(buf_idx, prompt_row),
             app.theme.isearch,
         );
+        apply_flyspell(
+            &mut cells,
+            app.flyspell_ranges(buf_idx),
+            app.theme.spell_error,
+        );
         let (chunk, col) = wrap_position(cursor_point.col, width);
         (wrap_cells(&cells, width), chunk, col)
     } else {
@@ -302,6 +307,20 @@ fn apply_spell_highlight(cells: &mut [(char, Style)], range: Option<(usize, usiz
     }
 }
 
+/// Underline live misspellings without changing the word's foreground or
+/// background, so it composes with search and `M-$` highlighting.
+fn apply_flyspell(cells: &mut [(char, Style)], ranges: &[(usize, usize)], style: Style) {
+    for &(start, end) in ranges {
+        let end = end.min(cells.len());
+        for cell in cells.iter_mut().take(end).skip(start) {
+            cell.1.underline = true;
+            if style.underline_color.is_some() {
+                cell.1.underline_color = style.underline_color;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +400,15 @@ mod tests {
         assert_eq!(cells[0].1.color, isearch.color);
         assert_eq!(cells[4].1.bg, lazy.bg);
         assert_eq!(cells[4].1.color, Style::default().color);
+    }
+
+    #[test]
+    fn flyspell_underline_preserves_text_style() {
+        let mut cells = vec![('a', Style::fg(Color::Green))];
+        let style = Style::default().underline().underline_color(Color::Red);
+        apply_flyspell(&mut cells, &[(0, 1)], style);
+        assert!(cells[0].1.underline);
+        assert_eq!(cells[0].1.underline_color, Some(Color::Red));
+        assert_eq!(cells[0].1.color, Color::Green);
     }
 }

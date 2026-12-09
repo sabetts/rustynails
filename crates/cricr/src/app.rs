@@ -604,6 +604,14 @@ pub struct App {
     spell_window: Option<WindowId>,
     /// Height available to the source and choices windows together.
     spell_total_rows: usize,
+    /// Misspelled-word ranges (prompt-line columns) for live underlines.
+    flyspell_ranges: Vec<(usize, usize)>,
+    /// The input the ranges were computed from, so work is redone only on change.
+    flyspell_input: String,
+    /// Which buffer `flyspell_input` belongs to.
+    flyspell_buffer: Option<usize>,
+    /// Set after a failed dictionary load so it isn't retried every frame.
+    flyspell_failed: bool,
     /// Height of the minibuffer during the current prompt, never shrinking as
     /// the candidate list narrows (extra rows are padded with blank lines).
     minibuffer_rows: u16,
@@ -692,6 +700,10 @@ impl App {
             spell_session: None,
             spell_window: None,
             spell_total_rows: 0,
+            flyspell_ranges: Vec::new(),
+            flyspell_input: String::new(),
+            flyspell_buffer: None,
+            flyspell_failed: false,
             minibuffer_rows: 1,
             previous: 0,
             activity_seq: 0,
@@ -3026,6 +3038,102 @@ impl App {
             .flatten()
     }
 
+    /// Misspelled word ranges (prompt-line columns) for the live underlines.
+    pub(crate) fn flyspell_ranges(&self, buffer: usize) -> &[(usize, usize)] {
+        if buffer == self.current {
+            &self.flyspell_ranges
+        } else {
+            &[]
+        }
+    }
+
+    /// Recompute the live spell-check underlines for the current buffer.
+    fn refresh_flyspell(&mut self) {
+        if !self.config.spell.flyspell {
+            self.flyspell_ranges.clear();
+            self.flyspell_input.clear();
+            self.flyspell_buffer = None;
+            return;
+        }
+        let current = self.current;
+        let (supported, input, base, point, ignore) = {
+            let entry = &self.buffers[current];
+            let supported = matches!(entry.kind, Kind::Channel | Kind::Query)
+                && entry.buffer.is_irc()
+                && entry.buffer.editable();
+            let input = entry.buffer.input();
+            let base = entry.buffer.prompt_len();
+            let point = (entry.buffer.point().row == entry.buffer.last_row())
+                .then(|| entry.buffer.point().col.saturating_sub(base));
+            let mut ignore = BTreeSet::new();
+            for nick in &entry.nicks {
+                ignore.insert(strip_prefixes(nick).to_lowercase());
+            }
+            if !entry.target.is_empty() {
+                ignore.insert(entry.target.to_lowercase());
+            }
+            ignore.insert(self.server_name(entry.server).to_lowercase());
+            (supported, input, base, point, ignore)
+        };
+        if !supported || input.is_empty() {
+            self.flyspell_ranges.clear();
+            self.flyspell_input = input;
+            self.flyspell_buffer = Some(current);
+            return;
+        }
+        if self.flyspell_buffer == Some(current) && self.flyspell_input == input {
+            return;
+        }
+        if self.spell.is_none() && !self.flyspell_failed {
+            match Checker::load(
+                &self.config.spell.language,
+                self.config.spell.dictionary_dir.as_deref(),
+            ) {
+                Ok(checker) => self.spell = Some(checker),
+                Err(_) => self.flyspell_failed = true,
+            }
+        }
+        let Some(checker) = self.spell.as_ref() else {
+            self.flyspell_ranges.clear();
+            self.flyspell_input = input;
+            self.flyspell_buffer = Some(current);
+            return;
+        };
+        let chars: Vec<char> = input.chars().collect();
+        let first = chars.iter().position(|c| !c.is_whitespace());
+        let command_start = first.filter(|&i| chars[i] == '/');
+        let mut ranges = Vec::new();
+        for (start, end) in checker.misspelled_words(&input) {
+            // Don't flag the word still being typed.
+            if let Some(point) = point {
+                if start <= point && point <= end {
+                    continue;
+                }
+            }
+            // Leave the command name after a leading `/` alone.
+            if command_start == Some(start) {
+                continue;
+            }
+            // Skip nicks/channels and URL-ish tokens.
+            if start > 0
+                && matches!(
+                    chars[start - 1],
+                    '#' | '@' | '+' | '&' | '~' | '!' | '/' | '.' | ':'
+                )
+            {
+                continue;
+            }
+            let word: String = chars[start..end].iter().collect();
+            if ignore.contains(&word.to_lowercase()) {
+                continue;
+            }
+            ranges.push((base + start, base + end));
+        }
+        self.flyspell_ranges = ranges;
+        self.flyspell_input = input;
+        self.flyspell_buffer = Some(current);
+    }
+
     fn end_spell(&mut self, point: Option<Pos>, message: Option<String>) {
         let session = self.spell_session.take();
         if let Some(id) = self.spell_window.take() {
@@ -3082,6 +3190,8 @@ impl App {
                 if let Some(checker) = self.checker() {
                     checker.accept(&word);
                 }
+                // The accepted word may lose its live underline.
+                self.flyspell_input.clear();
                 self.end_spell(Some(origin), None);
             }
             KeyCode::Char('r') => self.start_spell_replace(),
@@ -4542,6 +4652,7 @@ impl App {
             self.viewport_rows = (size.height as usize).saturating_sub(1 + minibuffer as usize);
         }
         self.ensure_scroll_visible();
+        self.refresh_flyspell();
         let full_repaint = self.repaint_for_buffer_switch(terminal);
         let mut viewport = None;
         emacs::terminal::render_frame(terminal, full_repaint, |frame| {
@@ -4907,6 +5018,7 @@ fn help_lines() -> Vec<String> {
         "  M-/            dabbrev-expand (complete from a word in the buffer)",
         "  C-M-/          dabbrev-completion (complete prefix and list matches)",
         "  M-$            spell-check the word at point",
+        "  (flyspell)     misspellings are underlined as you type",
         "  C-k            kill to end of line",
         "  M-Backspace    kill word backward",
         "  M-d            kill word forward",
@@ -6575,6 +6687,66 @@ mod tests {
         app.switch_to(ch);
         app.handle_paste("two  spaces and one".to_string());
         assert_eq!(app.current().buffer.input(), "two  spaces and one");
+    }
+
+    #[test]
+    fn flyspell_underlines_misspelled_input() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("helo wrld ");
+        app.refresh_flyspell();
+        let base = app.current().buffer.prompt_len();
+        assert_eq!(
+            app.flyspell_ranges(ch),
+            &[(base, base + 4), (base + 5, base + 9)]
+        );
+
+        // The word still being typed is left alone.
+        app.current_mut().buffer.set_input("helo wrld");
+        app.refresh_flyspell();
+        assert_eq!(app.flyspell_ranges(ch), &[(base, base + 4)]);
+
+        // Correct words have no underline.
+        app.current_mut().buffer.set_input("hello world ");
+        app.refresh_flyspell();
+        assert!(app.flyspell_ranges(ch).is_empty());
+    }
+
+    #[test]
+    fn flyspell_underlines_are_drawn_in_the_prompt() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        use ratatui::Terminal;
+
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(ch);
+        app.current_mut().buffer.set_input("helo wrld ");
+        app.refresh_flyspell();
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::draw(frame, &mut app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let mut found = false;
+        for y in 0..buffer.area.height as usize {
+            for x in 0..width.saturating_sub(3) {
+                let cells = &buffer.content()[y * width + x..y * width + x + 4];
+                let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+                if text == "helo" {
+                    found = true;
+                    for cell in cells {
+                        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                    }
+                }
+            }
+        }
+        assert!(found, "misspelled word should be rendered");
     }
 
     #[test]

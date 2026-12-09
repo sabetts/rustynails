@@ -173,6 +173,7 @@ window_height = 720
 [spell]
 language = "en_US"
 # dictionary_dir = "/path/to/dictionaries"
+flyspell = true        # underline misspelled input as you type
 
 # After an unexpected drop cricr reconnects with exponential backoff: it waits
 # initial_secs, then doubles the delay on each failed attempt until max_secs.
@@ -344,7 +345,9 @@ mod tests {
         assert!(TEMPLATE.contains("cursor_bg"));
         assert_eq!(cfg.spell.language, "en_US");
         assert!(cfg.spell.dictionary_dir.is_none());
+        assert!(cfg.spell.flyspell);
         assert!(TEMPLATE.contains("Built-in spell-check dictionaries: en_US, en_GB"));
+        assert!(TEMPLATE.contains("flyspell = true"));
     }
 
     #[test]
@@ -357,6 +360,10 @@ mod tests {
             cfg.spell.dictionary_dir.as_deref(),
             Some(Path::new("C:/dicts"))
         );
+        assert!(cfg.spell.flyspell);
+
+        let cfg: Config = toml::from_str("[spell]\nflyspell = false\n").unwrap();
+        assert!(!cfg.spell.flyspell);
     }
 
     #[test]
