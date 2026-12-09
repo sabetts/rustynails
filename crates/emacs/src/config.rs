@@ -99,6 +99,26 @@ impl Default for UiConfig {
     }
 }
 
+/// How misspelled input is marked.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SpellErrorStyle {
+    /// Resolve to the best supported style (`curl`).
+    #[default]
+    Auto,
+    /// Red wavy underline.
+    Curl,
+    /// Red straight underline.
+    Underline,
+}
+
+impl SpellErrorStyle {
+    /// Whether misspellings should use a wavy underline.
+    pub const fn is_curly(self) -> bool {
+        matches!(self, SpellErrorStyle::Auto | SpellErrorStyle::Curl)
+    }
+}
+
 /// The `[spell]` section common to every program.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -110,6 +130,8 @@ pub struct SpellConfig {
     pub dictionary_dir: Option<PathBuf>,
     /// Underline misspelled words in the input line as they are typed.
     pub flyspell: bool,
+    /// How to mark misspelled words.
+    pub error_style: SpellErrorStyle,
 }
 
 impl Default for SpellConfig {
@@ -118,6 +140,7 @@ impl Default for SpellConfig {
             language: "en_US".to_string(),
             dictionary_dir: None,
             flyspell: true,
+            error_style: SpellErrorStyle::Auto,
         }
     }
 }
@@ -181,6 +204,8 @@ mod tests {
         assert_eq!(spell.language, "en_US");
         assert!(spell.dictionary_dir.is_none());
         assert!(spell.flyspell);
+        assert_eq!(spell.error_style, SpellErrorStyle::Auto);
+        assert!(spell.error_style.is_curly());
 
         let spell: SpellConfig =
             toml::from_str("language = \"de_DE\"\ndictionary_dir = \"C:/dictionaries\"\n").unwrap();
@@ -190,8 +215,17 @@ mod tests {
             Some(Path::new("C:/dictionaries"))
         );
         assert!(spell.flyspell);
+        assert_eq!(spell.error_style, SpellErrorStyle::Auto);
 
         let spell: SpellConfig = toml::from_str("flyspell = false\n").unwrap();
         assert!(!spell.flyspell);
+
+        let spell: SpellConfig = toml::from_str("error_style = \"underline\"\n").unwrap();
+        assert_eq!(spell.error_style, SpellErrorStyle::Underline);
+        assert!(!spell.error_style.is_curly());
+
+        let spell: SpellConfig = toml::from_str("error_style = \"curl\"\n").unwrap();
+        assert_eq!(spell.error_style, SpellErrorStyle::Curl);
+        assert!(spell.error_style.is_curly());
     }
 }

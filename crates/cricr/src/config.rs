@@ -174,6 +174,8 @@ window_height = 720
 language = "en_US"
 # dictionary_dir = "/path/to/dictionaries"
 flyspell = true        # underline misspelled input as you type
+# How to mark misspellings: "auto" (wavy), "curl", or "underline".
+error_style = "auto"
 
 # After an unexpected drop cricr reconnects with exponential backoff: it waits
 # initial_secs, then doubles the delay on each failed attempt until max_secs.
@@ -346,8 +348,10 @@ mod tests {
         assert_eq!(cfg.spell.language, "en_US");
         assert!(cfg.spell.dictionary_dir.is_none());
         assert!(cfg.spell.flyspell);
+        assert!(cfg.spell.error_style.is_curly());
         assert!(TEMPLATE.contains("Built-in spell-check dictionaries: en_US, en_GB"));
         assert!(TEMPLATE.contains("flyspell = true"));
+        assert!(TEMPLATE.contains("error_style = \"auto\""));
     }
 
     #[test]
