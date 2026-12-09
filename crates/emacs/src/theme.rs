@@ -119,10 +119,10 @@ impl Theme {
                 keyword: Style::default().reverse(),
                 // font-lock-warning-face (dark bg): Red1, bold.
                 warning: Style::rgb(0xff, 0x00, 0x00).bold(),
-                // flyspell-incorrect: Red1 wavy underline (straight here).
+                // flyspell-incorrect: muted maroon wavy underline (straight here).
                 spell_error: Style::default()
                     .underline()
-                    .underline_color(Color::Rgb(0xff, 0x00, 0x00)),
+                    .underline_color(Color::Rgb(0x8b, 0x1a, 0x1a)),
                 track_nick: Style::default().reverse(),
                 track_keyword: Style::default().bold(),
 
@@ -155,10 +155,10 @@ impl Theme {
                 url: Style::default().bold(),
                 keyword: Style::default().reverse(),
                 warning: Style::rgb(0x8b, 0x00, 0x00).bold(), // dark red
-                // flyspell-incorrect: dark red wavy underline (straight here).
+                // flyspell-incorrect: dusty rose wavy underline (straight here).
                 spell_error: Style::default()
                     .underline()
-                    .underline_color(Color::Rgb(0xcd, 0x00, 0x00)),
+                    .underline_color(Color::Rgb(0xc0, 0x60, 0x60)),
                 track_nick: Style::default().reverse(),
                 track_keyword: Style::default().bold(),
 
@@ -274,11 +274,11 @@ mod tests {
         assert!(dark.spell_error.underline);
         assert_eq!(
             dark.spell_error.underline_color,
-            Some(Color::Rgb(0xff, 0x00, 0x00))
+            Some(Color::Rgb(0x8b, 0x1a, 0x1a))
         );
         assert_eq!(
             light.spell_error.underline_color,
-            Some(Color::Rgb(0xcd, 0x00, 0x00))
+            Some(Color::Rgb(0xc0, 0x60, 0x60))
         );
     }
 }
