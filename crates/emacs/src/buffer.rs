@@ -99,6 +99,8 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Color of the underline, when the terminal supports it.
+    pub underline_color: Option<Color>,
     pub strikethrough: bool,
     pub dim: bool,
     pub reverse: bool,
@@ -112,6 +114,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            underline_color: None,
             strikethrough: false,
             dim: false,
             reverse: false,
@@ -133,6 +136,11 @@ impl Style {
         self
     }
 
+    pub const fn underline_color(mut self, color: Color) -> Self {
+        self.underline_color = Some(color);
+        self
+    }
+
     pub const fn strikethrough(mut self) -> Self {
         self.strikethrough = true;
         self
@@ -150,6 +158,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            underline_color: None,
             strikethrough: false,
             dim: false,
             reverse: false,

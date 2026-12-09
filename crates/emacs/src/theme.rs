@@ -65,6 +65,8 @@ pub struct Theme {
     pub keyword: Style,
     /// `font-lock-warning-face`, used for `!!! ` error/disconnect lines.
     pub warning: Style,
+    /// `flyspell-incorrect`: misspelled words in the input line.
+    pub spell_error: Style,
     pub track_nick: Style,
     pub track_keyword: Style,
 
@@ -117,6 +119,10 @@ impl Theme {
                 keyword: Style::default().reverse(),
                 // font-lock-warning-face (dark bg): Red1, bold.
                 warning: Style::rgb(0xff, 0x00, 0x00).bold(),
+                // flyspell-incorrect: Red1 wavy underline (straight here).
+                spell_error: Style::default()
+                    .underline()
+                    .underline_color(Color::Rgb(0xff, 0x00, 0x00)),
                 track_nick: Style::default().reverse(),
                 track_keyword: Style::default().bold(),
 
@@ -149,6 +155,10 @@ impl Theme {
                 url: Style::default().bold(),
                 keyword: Style::default().reverse(),
                 warning: Style::rgb(0x8b, 0x00, 0x00).bold(), // dark red
+                // flyspell-incorrect: dark red wavy underline (straight here).
+                spell_error: Style::default()
+                    .underline()
+                    .underline_color(Color::Rgb(0xcd, 0x00, 0x00)),
                 track_nick: Style::default().reverse(),
                 track_keyword: Style::default().bold(),
 
@@ -260,5 +270,15 @@ mod tests {
         assert_eq!(dark.syntax.comment, Style::rgb(0xff, 0x7f, 0x24));
         assert_eq!(light.syntax.comment, Style::rgb(0xb2, 0x22, 0x22));
         assert!(dark.syntax.link.underline);
+        // flyspell-incorrect underline.
+        assert!(dark.spell_error.underline);
+        assert_eq!(
+            dark.spell_error.underline_color,
+            Some(Color::Rgb(0xff, 0x00, 0x00))
+        );
+        assert_eq!(
+            light.spell_error.underline_color,
+            Some(Color::Rgb(0xcd, 0x00, 0x00))
+        );
     }
 }

@@ -112,6 +112,65 @@ impl Checker {
     pub fn accept(&mut self, word: &str) {
         self.accepted.insert(word.to_string());
     }
+
+    /// Character ranges of misspelled words in `text`.
+    ///
+    /// Tokens that are not worth checking (short, numeric, underscored, or
+    /// all-caps acronyms) are skipped. Ranges point at the word without
+    /// surrounding apostrophes.
+    pub fn misspelled_words(&self, text: &str) -> Vec<(usize, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if !word_char(chars[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && word_char(chars[i]) {
+                i += 1;
+            }
+            let mut s = start;
+            let mut e = i;
+            while s < e && chars[s] == '\'' {
+                s += 1;
+            }
+            while e > s && chars[e - 1] == '\'' {
+                e -= 1;
+            }
+            let word: String = chars[s..e].iter().collect();
+            if !worth_checking(&word) {
+                continue;
+            }
+            if !self.check(&word) {
+                out.push((s, e));
+            }
+        }
+        out
+    }
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
+fn worth_checking(word: &str) -> bool {
+    let len = word.chars().count();
+    if len < 2 {
+        return false;
+    }
+    if !word.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if word.chars().any(|c| c.is_ascii_digit() || c == '_') {
+        return false;
+    }
+    // Acronyms like IRC or URL are usually intentional.
+    if word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+        return false;
+    }
+    true
 }
 
 fn read_dictionary_file(path: &Path) -> Result<String, String> {
@@ -301,6 +360,32 @@ mod tests {
         assert!(!checker.check("cricr"));
         checker.accept("cricr");
         assert!(checker.check("cricr"));
+    }
+
+    #[test]
+    fn misspelled_words_reports_bad_tokens() {
+        let checker = Checker::new().unwrap();
+        let text = "hello wrld IRC abc123 x";
+        let words: Vec<String> = checker
+            .misspelled_words(text)
+            .iter()
+            .map(|(s, e)| text.chars().skip(*s).take(e - s).collect())
+            .collect();
+        assert_eq!(words, vec!["wrld"]);
+    }
+
+    #[test]
+    fn misspelled_words_trim_apostrophes() {
+        let checker = Checker::new().unwrap();
+        assert_eq!(checker.misspelled_words("'wrld'"), vec![(1, 5)]);
+    }
+
+    #[test]
+    fn accepted_words_are_not_misspelled() {
+        let mut checker = Checker::new().unwrap();
+        assert_eq!(checker.misspelled_words("wrld"), vec![(0, 4)]);
+        checker.accept("wrld");
+        assert!(checker.misspelled_words("wrld").is_empty());
     }
 
     #[test]

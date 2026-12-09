@@ -209,6 +209,9 @@ pub fn rstyle(style: Style) -> RStyle {
     if style.underline {
         out = out.add_modifier(Modifier::UNDERLINED);
     }
+    if let Some(color) = style.underline_color {
+        out = out.underline_color(rcolor(color));
+    }
     if style.strikethrough {
         out = out.add_modifier(Modifier::CROSSED_OUT);
     }
@@ -631,5 +634,13 @@ mod tests {
         assert_eq!(cells[0].1.color, isearch.color);
         assert_eq!(cells[4].1.bg, lazy.bg);
         assert_eq!(cells[4].1.color, Style::default().color);
+    }
+
+    #[test]
+    fn rstyle_maps_underline_color() {
+        let style = Style::default().underline().underline_color(Color::Red);
+        let rendered = rstyle(style);
+        assert!(rendered.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(rendered.underline_color, Some(RColor::Red));
     }
 }

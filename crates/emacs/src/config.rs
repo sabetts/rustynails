@@ -108,6 +108,8 @@ pub struct SpellConfig {
     pub language: String,
     /// Directory containing `<language>.aff` and `<language>.dic`.
     pub dictionary_dir: Option<PathBuf>,
+    /// Underline misspelled words in the input line as they are typed.
+    pub flyspell: bool,
 }
 
 impl Default for SpellConfig {
@@ -115,6 +117,7 @@ impl Default for SpellConfig {
         SpellConfig {
             language: "en_US".to_string(),
             dictionary_dir: None,
+            flyspell: true,
         }
     }
 }
@@ -177,6 +180,7 @@ mod tests {
         let spell = SpellConfig::default();
         assert_eq!(spell.language, "en_US");
         assert!(spell.dictionary_dir.is_none());
+        assert!(spell.flyspell);
 
         let spell: SpellConfig =
             toml::from_str("language = \"de_DE\"\ndictionary_dir = \"C:/dictionaries\"\n").unwrap();
@@ -185,5 +189,9 @@ mod tests {
             spell.dictionary_dir.as_deref(),
             Some(Path::new("C:/dictionaries"))
         );
+        assert!(spell.flyspell);
+
+        let spell: SpellConfig = toml::from_str("flyspell = false\n").unwrap();
+        assert!(!spell.flyspell);
     }
 }
