@@ -267,3 +267,58 @@ async fn nickserv_identifies_before_joining() {
 
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
 }
+
+#[tokio::test]
+async fn names_reply_split_across_reads_is_reassembled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut wr) = stream.into_split();
+        let mut rd = BufReader::new(read_half);
+        while let Some(line) = read_line(&mut rd).await {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("CAP LS") {
+                wr.write_all(b":srv CAP * LS :\r\n").await.unwrap();
+            } else if upper.starts_with("CAP END") {
+                wr.write_all(b":srv 001 nick :Welcome\r\n").await.unwrap();
+            } else if upper.starts_with("JOIN #TEST") {
+                // Split a NAMES numeric mid-line, then pause longer than the
+                // client's 100ms drain tick. A reader that drops a cancelled
+                // read loses `:srv 353 nick = #em`; the fixed reader resumes it.
+                wr.write_all(b":srv 353 nick = #test :a").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                wr.write_all(b" b c\r\n").await.unwrap();
+                return;
+            }
+        }
+    });
+
+    let (_handle, mut rx) = spawn(ClientConfig {
+        server: "127.0.0.1".to_string(),
+        port: addr.port(),
+        tls: false,
+        nick: "nick".to_string(),
+        user_name: "u".to_string(),
+        full_name: "n".to_string(),
+        server_password: None,
+        sasl: None,
+        nickserv: None,
+        client_cert: None,
+        channels: vec!["#test".to_string()],
+    });
+
+    let mut names = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(Event::Names { nicks, .. })) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            names = Some(nicks);
+            break;
+        }
+    }
+    let _ = server.await;
+    assert_eq!(names.expect("no NAMES event"), vec!["a", "b", "c"]);
+}

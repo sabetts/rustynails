@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _};
 use tokio::io::{
-    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    self, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -342,25 +342,35 @@ async fn run(
     drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     drain.tick().await;
 
+    // Persistent read buffer. `read_until` appends partially-read bytes here if
+    // its future is cancelled by another `select!` branch, so keeping it across
+    // iterations lets us resume a line split across reads instead of losing its
+    // prefix. (The line reading is therefore cancellation tolerant.)
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+
     loop {
+        // A complete line may already be buffered (a read can finish but lose
+        // the `select!` race to another branch). Handle it before reading more.
+        if let Some(newline) = line_buf.iter().position(|&b| b == b'\n') {
+            let line = take_line(&mut line_buf, newline);
+            last_rx = tokio::time::Instant::now();
+            handle_line(line, &mut state, &mut writer, evt_tx, &mut pending).await?;
+            continue;
+        }
+
         tokio::select! {
-            line = read_line(&mut reader) => {
-                match line? {
-                    Some(line) => {
-                        last_rx = tokio::time::Instant::now();
-                        let _ = evt_tx.send(Event::Received { line: line.clone() });
-                        if let Ok(msg) = Message::parse(&line) {
-                            for out in state.on_message(&msg) {
-                                if let Out::Close = out { break; }
-                                apply(out, &mut writer, evt_tx, &mut pending).await?;
-                            }
-                        }
+            read = reader.read_until(b'\n', &mut line_buf) => {
+                if read? == 0 {
+                    // EOF. Preserve a final line that arrived without a newline.
+                    if !line_buf.is_empty() {
+                        let line = take_partial_line(&mut line_buf);
+                        handle_line(line, &mut state, &mut writer, evt_tx, &mut pending).await?;
                     }
-                    None => {
-                        let _ = evt_tx.send(Event::Disconnected { reason: "Connection closed".into() });
-                        return Ok(());
-                    }
+                    let _ = evt_tx.send(Event::Disconnected { reason: "Connection closed".into() });
+                    return Ok(());
                 }
+                // Bytes arrived; loop back to flush the completed line.
+                last_rx = tokio::time::Instant::now();
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -404,6 +414,29 @@ async fn run(
     }
 }
 
+/// Parse one received line and apply the resulting events.
+async fn handle_line<W>(
+    line: String,
+    state: &mut State,
+    writer: &mut W,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    pending: &mut VecDeque<String>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = evt_tx.send(Event::Received { line: line.clone() });
+    if let Ok(msg) = Message::parse(&line) {
+        for out in state.on_message(&msg) {
+            if let Out::Close = out {
+                break;
+            }
+            apply(out, writer, evt_tx, pending).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn apply<W>(
     out: Out,
     writer: &mut W,
@@ -441,19 +474,26 @@ where
     Ok(())
 }
 
-async fn read_line<R>(reader: &mut R) -> io::Result<Option<String>>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut buf = Vec::with_capacity(512);
-    let n = reader.read_until(b'\n', &mut buf).await?;
-    if n == 0 {
-        return Ok(None);
+/// Remove and return the line ending at `newline` (inclusive), trimmed of its
+/// trailing CR/LF. Invalid UTF-8 is replaced rather than rejected (IRC input is
+/// treated leniently, as before).
+fn take_line(buf: &mut Vec<u8>, newline: usize) -> String {
+    let mut bytes: Vec<u8> = buf.drain(..=newline).collect();
+    trim_line_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Remove and return everything buffered as a final line without a terminator.
+fn take_partial_line(buf: &mut Vec<u8>) -> String {
+    let mut bytes = std::mem::take(buf);
+    trim_line_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn trim_line_end(bytes: &mut Vec<u8>) {
+    while matches!(bytes.last(), Some(b'\n') | Some(b'\r')) {
+        bytes.pop();
     }
-    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
-        buf.pop();
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn tls_connector(config: &ClientConfig) -> anyhow::Result<TlsConnector> {
@@ -807,5 +847,49 @@ mod tests {
         assert!(limiter.take());
         assert!(limiter.take());
         assert!(!limiter.take());
+    }
+
+    #[test]
+    fn take_line_strips_terminator_and_split_line_reassembles() {
+        // Mirrors the cancellation case: a partially read line keeps its bytes
+        // in the shared buffer, then the rest arrives and completes the line.
+        let mut buf: Vec<u8> = b":srv 353 nick = #em".to_vec();
+        buf.extend_from_slice(b"b :a b c\r\n");
+        let newline = buf.iter().position(|&b| b == b'\n').unwrap();
+        assert_eq!(
+            take_line(&mut buf, newline),
+            ":srv 353 nick = #emb :a b c"
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn take_partial_line_returns_final_unterminated_line() {
+        let mut buf = b"hello\r".to_vec();
+        assert_eq!(take_partial_line(&mut buf), "hello");
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_until_keeps_partial_bytes() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let mut buf: Vec<u8> = Vec::new();
+
+        writer.write_all(b":srv 353 nick = #em").await.unwrap();
+        // No newline yet, so the read blocks and is cancelled by the timeout.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            reader.read_until(b'\n', &mut buf),
+        )
+        .await;
+        assert!(timed_out.is_err(), "read should still await a newline");
+        assert_eq!(buf, b":srv 353 nick = #em");
+
+        writer.write_all(b"b :a b c\r\n").await.unwrap();
+        let n = reader.read_until(b'\n', &mut buf).await.unwrap();
+        assert!(n > 0);
+        let newline = buf.iter().position(|&b| b == b'\n').unwrap();
+        assert_eq!(take_line(&mut buf, newline), ":srv 353 nick = #emb :a b c");
     }
 }
