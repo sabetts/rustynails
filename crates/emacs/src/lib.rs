@@ -4,6 +4,7 @@
 //! ring, input history, and incremental-search state.
 
 pub mod arg;
+pub mod backend;
 pub mod buffer;
 pub mod clipboard;
 pub mod config;

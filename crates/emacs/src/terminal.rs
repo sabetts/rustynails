@@ -25,6 +25,14 @@ pub struct TerminalOptions {
 
 /// Enter raw mode and the alternate screen, enabling the requested features.
 pub fn init(options: TerminalOptions) -> Result<Terminal<CrosstermBackend<Stdout>>> {
+    init_with_backend(CrosstermBackend::new(std::io::stdout()), options)
+}
+
+/// Enter raw mode and the alternate screen with a caller-supplied backend.
+pub fn init_with_backend<B: Backend>(backend: B, options: TerminalOptions) -> Result<Terminal<B>>
+where
+    B::Error: Send + Sync + 'static,
+{
     enable_raw_mode()?;
     let mut out = std::io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -34,7 +42,6 @@ pub fn init(options: TerminalOptions) -> Result<Terminal<CrosstermBackend<Stdout
     if options.mouse {
         execute!(out, EnableMouseCapture)?;
     }
-    let backend = CrosstermBackend::new(out);
     Ok(Terminal::new(backend)?)
 }
 
@@ -106,19 +113,15 @@ fn cell_is_skipped(cell: &Cell) -> bool {
 }
 
 /// Undo [`init`], restoring the terminal even if the app failed.
-pub fn restore(terminal: &mut Terminal<CrosstermBackend<Stdout>>, options: TerminalOptions) {
+pub fn restore<B: Backend>(terminal: &mut Terminal<B>, options: TerminalOptions) {
     disable_raw_mode().ok();
+    let mut out = std::io::stdout();
     if options.mouse {
-        execute!(terminal.backend_mut(), DisableMouseCapture).ok();
+        execute!(out, DisableMouseCapture).ok();
     }
     if options.focus {
-        execute!(terminal.backend_mut(), DisableFocusChange).ok();
+        execute!(out, DisableFocusChange).ok();
     }
-    execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    )
-    .ok();
+    execute!(out, DisableBracketedPaste, LeaveAlternateScreen).ok();
     terminal.show_cursor().ok();
 }
