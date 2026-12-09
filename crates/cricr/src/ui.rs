@@ -181,6 +181,7 @@ fn draw_buffer(
             &mut cells,
             app.flyspell_ranges(buf_idx),
             app.theme.spell_error,
+            app.spell_curly(),
         );
         let (chunk, col) = wrap_position(cursor_point.col, width);
         (wrap_cells(&cells, width), chunk, col)
@@ -309,11 +310,17 @@ fn apply_spell_highlight(cells: &mut [(char, Style)], range: Option<(usize, usiz
 
 /// Underline live misspellings without changing the word's foreground or
 /// background, so it composes with search and `M-$` highlighting.
-fn apply_flyspell(cells: &mut [(char, Style)], ranges: &[(usize, usize)], style: Style) {
+fn apply_flyspell(
+    cells: &mut [(char, Style)],
+    ranges: &[(usize, usize)],
+    style: Style,
+    curly: bool,
+) {
     for &(start, end) in ranges {
         let end = end.min(cells.len());
         for cell in cells.iter_mut().take(end).skip(start) {
             cell.1.underline = true;
+            cell.1.curly_underline = curly;
             if style.underline_color.is_some() {
                 cell.1.underline_color = style.underline_color;
             }
@@ -406,9 +413,20 @@ mod tests {
     fn flyspell_underline_preserves_text_style() {
         let mut cells = vec![('a', Style::fg(Color::Green))];
         let style = Style::default().underline().underline_color(Color::Red);
-        apply_flyspell(&mut cells, &[(0, 1)], style);
+        apply_flyspell(&mut cells, &[(0, 1)], style, true);
         assert!(cells[0].1.underline);
+        assert!(cells[0].1.curly_underline);
         assert_eq!(cells[0].1.underline_color, Some(Color::Red));
         assert_eq!(cells[0].1.color, Color::Green);
+    }
+
+    #[test]
+    fn flyspell_underline_style_can_be_straight() {
+        let mut cells = vec![('a', Style::default())];
+        let style = Style::default().underline().underline_color(Color::Red);
+        apply_flyspell(&mut cells, &[(0, 1)], style, false);
+        assert!(cells[0].1.underline);
+        assert!(!cells[0].1.curly_underline);
+        assert_eq!(cells[0].1.underline_color, Some(Color::Red));
     }
 }

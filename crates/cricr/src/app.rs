@@ -3038,6 +3038,11 @@ impl App {
             .flatten()
     }
 
+    /// Whether live misspellings should use a wavy underline.
+    pub(crate) fn spell_curly(&self) -> bool {
+        self.config.spell.error_style.is_curly()
+    }
+
     /// Misspelled word ranges (prompt-line columns) for the live underlines.
     pub(crate) fn flyspell_ranges(&self, buffer: usize) -> &[(usize, usize)] {
         if buffer == self.current {
@@ -6742,6 +6747,7 @@ mod tests {
                     found = true;
                     for cell in cells {
                         assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                        assert!(cell.modifier.contains(emacs::ui::UNDERCURL));
                     }
                 }
             }

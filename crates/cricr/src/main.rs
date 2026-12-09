@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use cricr::{app, config};
+use emacs::backend::AnsiBackend;
 use emacs::terminal::{self, TerminalOptions};
 
 /// A standalone TUI IRC client with Emacs-style editing.
@@ -33,14 +34,14 @@ async fn run(cfg: config::Config) -> Result<()> {
         mouse: cfg.ui.mouse,
         focus: true,
     };
-    let mut terminal = terminal::init(options)?;
+    let mut terminal = terminal::init_with_backend(AnsiBackend::new(std::io::stdout()), options)?;
     let result = run_app(&mut terminal, cfg).await;
     terminal::restore(&mut terminal, options);
     result
 }
 
 async fn run_app(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut ratatui::Terminal<AnsiBackend<std::io::Stdout>>,
     cfg: config::Config,
 ) -> Result<()> {
     let (net_tx, net_rx) = tokio::sync::mpsc::unbounded_channel();
