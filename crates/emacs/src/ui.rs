@@ -13,6 +13,12 @@ use crate::buffer::{Buffer, Color, Line, Pos, Style};
 use crate::search::{Search, SearchDirection};
 use crate::window::{Divider, SplitAxis, WindowId, WindowTree};
 
+/// Ratatui's first unused modifier bit, used to request a wavy underline.
+///
+/// Only the ANSI backend interprets this bit; other backends see the
+/// accompanying `UNDERLINED` bit and draw a plain underline.
+pub const UNDERCURL: Modifier = Modifier::from_bits_retain(0b0010_0000_0000);
+
 /// Where to draw the point. During a forward isearch Emacs leaves point at the
 /// end of the match; backward searches leave it at the beginning.
 pub fn display_point(search: &Search, point: Pos) -> Pos {
@@ -206,8 +212,11 @@ pub fn rstyle(style: Style) -> RStyle {
     if style.italic {
         out = out.add_modifier(Modifier::ITALIC);
     }
-    if style.underline {
+    if style.underline || style.curly_underline {
         out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.curly_underline {
+        out = out.add_modifier(UNDERCURL);
     }
     if let Some(color) = style.underline_color {
         out = out.underline_color(rcolor(color));
@@ -642,5 +651,18 @@ mod tests {
         let rendered = rstyle(style);
         assert!(rendered.add_modifier.contains(Modifier::UNDERLINED));
         assert_eq!(rendered.underline_color, Some(RColor::Red));
+    }
+
+    #[test]
+    fn rstyle_maps_curly_underline_to_both_bits() {
+        let rendered = rstyle(Style::default().curly().underline_color(Color::Red));
+        assert!(rendered.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(rendered.add_modifier.contains(UNDERCURL));
+        assert_eq!(rendered.underline_color, Some(RColor::Red));
+    }
+
+    #[test]
+    fn undercurl_uses_an_unclaimed_modifier_bit() {
+        assert!(!Modifier::all().contains(UNDERCURL));
     }
 }

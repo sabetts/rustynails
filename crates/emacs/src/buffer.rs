@@ -99,6 +99,8 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// Draw the underline with a wavy style where the terminal supports it.
+    pub curly_underline: bool,
     /// Color of the underline, when the terminal supports it.
     pub underline_color: Option<Color>,
     pub strikethrough: bool,
@@ -114,6 +116,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            curly_underline: false,
             underline_color: None,
             strikethrough: false,
             dim: false,
@@ -133,6 +136,12 @@ impl Style {
 
     pub const fn underline(mut self) -> Self {
         self.underline = true;
+        self
+    }
+
+    pub const fn curly(mut self) -> Self {
+        self.underline = true;
+        self.curly_underline = true;
         self
     }
 
@@ -158,6 +167,7 @@ impl Style {
             bold: false,
             italic: false,
             underline: false,
+            curly_underline: false,
             underline_color: None,
             strikethrough: false,
             dim: false,
