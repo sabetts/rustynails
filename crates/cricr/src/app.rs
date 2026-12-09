@@ -156,6 +156,28 @@ pub struct Chan {
     /// Width the buffer's scrollback is currently wrapped at.
     pub wrap_width: usize,
     pub topic: Option<String>,
+    /// Whether contiguous JOIN/PART/QUIT lines should be merged (channels only).
+    compress: bool,
+    /// The open run of mergeable event lines at the tail of the buffer.
+    tail_run: Option<TailRun>,
+}
+
+/// The trailing run of JOIN/PART/QUIT lines being compressed into one line.
+struct TailRun {
+    /// Canonical lowercase nick with status prefixes stripped, for matching.
+    nick_key: String,
+    /// `month_index` of the run's first line; runs never cross a month.
+    month: i32,
+    /// Timestamp prefix captured from the first line (e.g. `"12:34 "`).
+    prefix: String,
+    /// The buffer's timestamp-dedup state at the run's first line, restored
+    /// when a later event is merged so a new minute doesn't leak into the
+    /// next line's prefix.
+    last_timestamp: String,
+    /// Summary head without reasons, e.g. `"*** alice JOIN PART"`.
+    head: String,
+    /// The exact unwrapped line currently displayed for this run.
+    line: Line,
 }
 
 impl emacs::registry::VisitOrder for Chan {
@@ -883,6 +905,8 @@ impl App {
             last_month: None,
             wrap_width: self.fill_column,
             topic: None,
+            compress: kind == Kind::Channel && self.config.ui.compress_events,
+            tail_run: None,
         });
         let idx = self.buffers.len() - 1;
         self.load_cached_history(idx);
@@ -907,7 +931,14 @@ impl App {
         if entries.is_empty() {
             return;
         }
+        // Merge runs of JOIN/PART/QUIT for display without rewriting the cache.
+        let entries = if self.buffers[idx].kind == Kind::Channel && self.buffers[idx].compress {
+            compress_history_entries(entries)
+        } else {
+            entries
+        };
         // Render/re-wrap in order so the timestamp column dedups as it did live.
+        self.buffers[idx].tail_run = None;
         self.buffers[idx].last_timestamp.clear();
         self.buffers[idx].last_month = None;
         let wrap_width = self.buffers[idx].wrap_width;
@@ -1031,8 +1062,16 @@ impl App {
     }
 
     fn push_line(&mut self, buf: usize, line: Line) {
-        // Record the unwrapped logical line for the history cache before it is
-        // split into physical (wrapped) lines.
+        // Any ordinary line ends a run of mergeable event lines.
+        self.buffers[buf].tail_run = None;
+        self.record_history(buf, &line);
+        self.emit_display(buf, &line);
+    }
+
+    /// Append a logical line to the on-disk history cache (channel/query only).
+    /// This always receives the *raw* line, so the history v1 format is
+    /// unchanged even when the display merges event lines.
+    fn record_history(&mut self, buf: usize, line: &Line) {
         if self.history_dir.is_some()
             && matches!(self.buffers[buf].kind, Kind::Channel | Kind::Query)
         {
@@ -1043,7 +1082,11 @@ impl App {
             });
             self.buffers[buf].history_dirty = true;
         }
-        // A date separator when the month changes (channel/query scrollback).
+    }
+
+    /// Insert a date separator when the month changes, then wrap and append
+    /// `line` to the display buffer.
+    fn emit_display(&mut self, buf: usize, line: &Line) {
         if let Some(time) = line.time {
             if matches!(self.buffers[buf].kind, Kind::Channel | Kind::Query) {
                 if let Some(marker) = self.take_date_marker(buf, time) {
@@ -1057,6 +1100,95 @@ impl App {
             self.buffers[buf].buffer.push_line(wrapped);
         }
         self.trim_scrollback(buf);
+    }
+
+    /// Push a JOIN/PART/QUIT line, merging it into the trailing run of events
+    /// from the same nick when `compress_events` is enabled.
+    fn push_event_line(&mut self, buf: usize, line: Line, nick: &str, response: &str) {
+        self.record_history(buf, &line);
+        if self.buffers[buf].kind != Kind::Channel || !self.buffers[buf].compress {
+            self.buffers[buf].tail_run = None;
+            self.emit_display(buf, &line);
+            return;
+        }
+        let time = line.time.unwrap_or_else(now_epoch);
+        let month = month_index(time);
+        let nick_key = strip_prefixes(nick).to_ascii_lowercase();
+        let continues = self.buffers[buf]
+            .tail_run
+            .as_ref()
+            .is_some_and(|run| run.nick_key == nick_key && run.month == month);
+        if continues {
+            let (prefix, head, old_line, run_ts) = {
+                let run = self.buffers[buf].tail_run.as_mut().unwrap();
+                run.head.push(' ');
+                run.head.push_str(response);
+                (
+                    run.prefix.clone(),
+                    run.head.clone(),
+                    run.line.clone(),
+                    run.last_timestamp.clone(),
+                )
+            };
+            let merged = self.event_summary_line(prefix, head, time);
+            self.replace_tail_line(buf, &old_line, &merged);
+            if let Some(run) = self.buffers[buf].tail_run.as_mut() {
+                run.line = merged;
+            }
+            // Undo the dedup state the discarded raw line advanced.
+            self.buffers[buf].last_timestamp = run_ts;
+            return;
+        }
+        // Start a new run: show the raw line (with its reason) as it arrives.
+        self.buffers[buf].tail_run = None;
+        let prefix = line
+            .spans
+            .first()
+            .map(|span| span.text.clone())
+            .unwrap_or_default();
+        let head = format!("*** {nick} {response}");
+        self.emit_display(buf, &line);
+        let last_timestamp = self.buffers[buf].last_timestamp.clone();
+        self.buffers[buf].tail_run = Some(TailRun {
+            nick_key,
+            month,
+            prefix,
+            last_timestamp,
+            head,
+            line,
+        });
+    }
+
+    /// Replace the display rows of the current tail line with `merged`.
+    fn replace_tail_line(&mut self, buf: usize, old_line: &Line, merged: &Line) {
+        let wrap_width = self.buffers[buf].wrap_width;
+        let rows = old_line.wrap(wrap_width).len();
+        for _ in 0..rows {
+            let prompt = self.buffers[buf].buffer.last_row();
+            if prompt == 0 {
+                break;
+            }
+            self.buffers[buf].buffer.remove_line(prompt - 1);
+        }
+        let start = self.buffers[buf].buffer.last_row();
+        for wrapped in merged.wrap(wrap_width) {
+            self.buffers[buf].buffer.push_line(wrapped);
+        }
+        self.last_push_row = start;
+        self.trim_scrollback(buf);
+    }
+
+    /// A merged event line: `*** nick JOIN PART ...` in the server face.
+    fn event_summary_line(&self, prefix: String, head: String, time: i64) -> Line {
+        let indent = prefix.chars().count() + head.chars().count();
+        let mut line = Line::from_spans(vec![
+            Span::new(prefix, self.theme.timestamp),
+            Span::new(head.clone(), self.theme.server),
+        ])
+        .indented(indent)
+        .with_source(head);
+        line.time = Some(time);
+        line
     }
 
     /// Record `time` as the buffer's latest month and return a date separator
@@ -1159,6 +1291,8 @@ impl App {
 
     /// Insert a "read up to here" separator at `row` and record it.
     fn insert_marker(&mut self, buf: usize, row: usize) {
+        // A separator after the tail line means the run is no longer at the end.
+        self.buffers[buf].tail_run = None;
         let marker = self.marker_line(buf);
         self.buffers[buf].buffer.insert_line(row, marker);
         self.buffers[buf].marker_row = Some(row);
@@ -1175,6 +1309,7 @@ impl App {
 
     /// Remove a buffer's read-marker separator, if present.
     fn remove_marker(&mut self, buf: usize) {
+        self.buffers[buf].tail_run = None;
         if let Some(row) = self.buffers[buf].marker_row.take() {
             if row < self.buffers[buf].buffer.len() {
                 self.buffers[buf].buffer.remove_line(row);
@@ -4392,7 +4527,7 @@ impl App {
                 let idx = self.ensure_buffer(server, channel.clone(), Kind::Channel);
                 self.add_nick(idx, &nick);
                 let line = self.server_line(idx, Some(&nick), "JOIN", "");
-                self.push_line(idx, line);
+                self.push_event_line(idx, line, &nick, "JOIN");
                 // Our own /join should surface the new channel as activity,
                 // and marks it to be rejoined after a reconnect.
                 if same_nick(&nick, &self.our_nick(server)) {
@@ -4413,7 +4548,7 @@ impl App {
                     self.remove_nick(idx, &nick);
                     let line =
                         self.server_line(idx, Some(&nick), "PART", &format!("{channel} {reason}"));
-                    self.push_line(idx, line);
+                    self.push_event_line(idx, line, &nick, "PART");
                 }
             }
             Event::Kick {
@@ -4440,7 +4575,7 @@ impl App {
                     {
                         self.remove_nick(idx, &nick);
                         let line = self.server_line(idx, Some(&nick), "QUIT", &reason);
-                        self.push_line(idx, line);
+                        self.push_event_line(idx, line, &nick, "QUIT");
                     }
                 }
             }
@@ -5250,6 +5385,60 @@ fn line_body(line: &Line) -> String {
     let mut out = String::new();
     for span in &line.spans[1..] {
         out.push_str(&span.text);
+    }
+    out
+}
+
+/// Split a cached `*** <nick> RESPONSE ...` body into `(nick, RESPONSE)` when
+/// RESPONSE is one of the mergeable events.
+fn event_parts(body: &str) -> Option<(&str, &str)> {
+    let rest = body.strip_prefix("*** ")?;
+    let mut tokens = rest.split_whitespace();
+    let nick = tokens.next()?;
+    let response = tokens.next()?;
+    matches!(response, "JOIN" | "PART" | "QUIT").then_some((nick, response))
+}
+
+/// Merge contiguous JOIN/PART/QUIT lines from the same nick in cached history.
+/// A lone event keeps its raw body (and reason); a run of two or more becomes
+/// `*** nick RESPONSE ...` with reasons dropped. The cache itself is untouched.
+fn compress_history_entries(entries: Vec<history::Entry>) -> Vec<history::Entry> {
+    struct Open {
+        nick_key: String,
+        month: i32,
+        out_idx: usize,
+        nick: String,
+        responses: Vec<String>,
+    }
+
+    let mut out: Vec<history::Entry> = Vec::with_capacity(entries.len());
+    let mut open: Option<Open> = None;
+    for (time, body) in entries {
+        let Some((nick, response)) = event_parts(&body) else {
+            open = None;
+            out.push((time, body));
+            continue;
+        };
+        let nick_key = strip_prefixes(nick).to_ascii_lowercase();
+        let month = month_index(time);
+        if let Some(run) = &mut open {
+            if run.nick_key == nick_key && run.month == month {
+                run.responses.push(response.to_string());
+                out[run.out_idx].1 = format!("*** {} {}", run.nick, run.responses.join(" "));
+                continue;
+            }
+        }
+        let out_idx = out.len();
+        let nick_owned = nick.to_string();
+        let responses = vec![response.to_string()];
+        out.push((time, body));
+        open = Some(Open {
+            nick_key,
+            month,
+            out_idx,
+            nick: nick_owned,
+            responses,
+        });
     }
     out
 }
@@ -7803,6 +7992,208 @@ mod tests {
         );
         assert!(buffer_text(&app, ch).iter().any(|l| l.contains("QUIT")));
         assert!(app.buffers[ch].nicks.is_empty());
+    }
+
+    #[test]
+    fn compress_events_merges_contiguous_join_part() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Part {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+                reason: "bye".to_string(),
+            },
+        );
+        let text = buffer_text(&app, ch);
+        let events: Vec<&String> = text.iter().filter(|l| l.contains("*** alice")).collect();
+        assert_eq!(events.len(), 1, "{text:?}");
+        assert!(events[0].contains("*** alice JOIN PART"), "{text:?}");
+        assert!(!events[0].contains("bye"), "reason dropped: {text:?}");
+    }
+
+    #[test]
+    fn compress_events_merges_repeated_events() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Part {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+                reason: String::new(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Quit {
+                nick: "alice".to_string(),
+                reason: "Quit: leaving".to_string(),
+            },
+        );
+        let text = buffer_text(&app, ch);
+        let events: Vec<&String> = text.iter().filter(|l| l.contains("*** alice")).collect();
+        assert_eq!(events.len(), 1, "{text:?}");
+        assert!(
+            events[0].contains("*** alice JOIN PART JOIN QUIT"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn compress_events_breaks_on_chat() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Privmsg {
+                from: "bob".to_string(),
+                target: "#c".to_string(),
+                text: "hi".to_string(),
+                tags: Vec::new(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Part {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+                reason: "bye".to_string(),
+            },
+        );
+        let text = buffer_text(&app, ch);
+        let events: Vec<&String> = text.iter().filter(|l| l.contains("*** alice")).collect();
+        assert_eq!(events.len(), 2, "{text:?}");
+        assert!(events.iter().any(|l| l.contains("PART #c bye")), "{text:?}");
+    }
+
+    #[test]
+    fn compress_events_does_not_merge_different_nicks() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        for nick in ["alice", "bob"] {
+            app.handle_event(
+                0,
+                Event::Join {
+                    channel: "#c".to_string(),
+                    nick: nick.to_string(),
+                },
+            );
+        }
+        let text = buffer_text(&app, ch);
+        let events: Vec<&String> = text.iter().filter(|l| l.contains("***")).collect();
+        assert_eq!(events.len(), 2, "{text:?}");
+    }
+
+    #[test]
+    fn compress_events_can_be_disabled() {
+        let mut cfg = test_config();
+        cfg.ui.compress_events = false;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(cfg, tx);
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        app.handle_event(
+            0,
+            Event::Part {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+                reason: "bye".to_string(),
+            },
+        );
+        let text = buffer_text(&app, ch);
+        let events: Vec<&String> = text.iter().filter(|l| l.contains("*** alice")).collect();
+        assert_eq!(events.len(), 2, "{text:?}");
+        assert!(events.iter().any(|l| l.contains("PART #c bye")), "{text:?}");
+    }
+
+    #[test]
+    fn compress_events_extend_after_rewrap() {
+        let mut app = app_without_servers();
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.buffers[ch].wrap_width = 40;
+        app.handle_event(
+            0,
+            Event::Join {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+            },
+        );
+        // Simulate the pane narrowing: the tail line now occupies more rows.
+        app.buffers[ch].wrap_width = 12;
+        let _ = app.buffers[ch].buffer.rewrap_lines(12);
+        app.handle_event(
+            0,
+            Event::Part {
+                channel: "#c".to_string(),
+                nick: "alice".to_string(),
+                reason: "bye".to_string(),
+            },
+        );
+        let joined = buffer_text(&app, ch).join("\n");
+        let flat: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(flat.matches("alice").count(), 1, "{joined}");
+        assert_eq!(flat.matches("JOINPART").count(), 1, "{joined}");
+    }
+
+    #[tokio::test]
+    async fn compress_cached_history_merges_runs() {
+        let dir = std::env::temp_dir().join(format!("cricr-hist-compress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let entries = vec![
+            (ts(2026, 4, 10), "<alice> hi".to_string()),
+            (ts(2026, 4, 10), "*** alice JOIN".to_string()),
+            (ts(2026, 4, 10), "*** alice PART #c bye".to_string()),
+        ];
+        history::append(&dir, "127.0.0.1", "#c", &entries).unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(hist_config(&dir), tx);
+        let ch = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        let text = buffer_text(&app, ch);
+        assert!(
+            text.iter().any(|l| l.contains("*** alice JOIN PART")),
+            "{text:?}"
+        );
+        assert!(!text.iter().any(|l| l.contains("bye")), "{text:?}");
+        // The v1 cache itself is unchanged.
+        assert_eq!(history::load(&dir, "127.0.0.1", "#c", 10), entries);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

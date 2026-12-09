@@ -155,6 +155,7 @@ scrollback_lines = 100000
 fill_column = 80      # max word-wrap column; narrow windows wrap sooner (0 = off)
 clipboard = true      # mirror kills/copies to the system clipboard (OSC 52)
 title_badge = true    # show buffers with activity in the terminal title (OSC 2)
+compress_events = true # merge consecutive JOIN/PART/QUIT lines from one nick
 background = "dark"   # or "light"
 mouse = true          # capture mouse events for URL clicks, wheel scrolling, and divider dragging
 window_number_delay_ms = 250  # M-g overlay delay in milliseconds
@@ -337,6 +338,8 @@ mod tests {
         assert!(cfg.ui.clipboard);
         assert!(cfg.ui.title_badge);
         assert!(TEMPLATE.contains("title_badge"));
+        assert!(cfg.ui.compress_events);
+        assert!(TEMPLATE.contains("compress_events"));
         assert!(cfg.ui.mouse);
         assert_eq!(cfg.ui.window_number_delay_ms, 250);
         assert!(TEMPLATE.contains("mouse"));
@@ -393,6 +396,15 @@ mod tests {
 
         let cfg: Config = toml::from_str("[ui]\ntitle_badge = false\n").unwrap();
         assert!(!cfg.ui.title_badge);
+    }
+
+    #[test]
+    fn compress_events_defaults_and_overrides() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.ui.compress_events);
+
+        let cfg: Config = toml::from_str("[ui]\ncompress_events = false\n").unwrap();
+        assert!(!cfg.ui.compress_events);
     }
 
     #[test]

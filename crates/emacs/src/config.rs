@@ -53,6 +53,9 @@ pub struct UiConfig {
     pub fill_column: usize,
     /// `rcirc`: show buffers with pending activity in the terminal title.
     pub title_badge: bool,
+    /// `cricr`: merge consecutive JOIN/PART/QUIT lines from the same nick in
+    /// channel buffers into a single summary line.
+    pub compress_events: bool,
     /// `diredrs`: list dotfiles, like `ls -a`.
     pub show_hidden: bool,
     /// `diredrs`: show file sizes in human-readable units (K, M, G).
@@ -86,6 +89,7 @@ impl Default for UiConfig {
             scrollback_lines: 100_000,
             fill_column: 80,
             title_badge: true,
+            compress_events: true,
             show_hidden: true,
             human_sizes: true,
             scroll_margin: 1,
@@ -185,6 +189,7 @@ mod tests {
         assert_eq!(ui.fill_column, 80);
         assert!(ui.clipboard);
         assert!(ui.title_badge);
+        assert!(ui.compress_events);
         assert!(ui.show_hidden);
         assert!(ui.human_sizes);
         assert_eq!(ui.scroll_margin, 1);
