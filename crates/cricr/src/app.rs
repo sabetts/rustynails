@@ -3063,9 +3063,7 @@ impl App {
         let current = self.current;
         let (supported, input, base, point, ignore) = {
             let entry = &self.buffers[current];
-            let supported = matches!(entry.kind, Kind::Channel | Kind::Query)
-                && entry.buffer.is_irc()
-                && entry.buffer.editable();
+            let supported = entry.buffer.is_irc() && entry.buffer.editable();
             let input = entry.buffer.input();
             let base = entry.buffer.prompt_len();
             let point = (entry.buffer.point().row == entry.buffer.last_row())
@@ -3105,19 +3103,18 @@ impl App {
             return;
         };
         let chars: Vec<char> = input.chars().collect();
-        let first = chars.iter().position(|c| !c.is_whitespace());
-        let command_start = first.filter(|&i| chars[i] == '/');
+        let text_start = flyspell_text_start(&chars);
         let mut ranges = Vec::new();
         for (start, end) in checker.misspelled_words(&input) {
+            // Slash commands only spell-check their free-text arguments.
+            if start < text_start {
+                continue;
+            }
             // Don't flag the word still being typed.
             if let Some(point) = point {
                 if start <= point && point <= end {
                     continue;
                 }
-            }
-            // Leave the command name after a leading `/` alone.
-            if command_start == Some(start) {
-                continue;
             }
             // Skip nicks/channels and URL-ish tokens.
             if start > 0
@@ -4915,6 +4912,52 @@ fn is_channel(target: &str) -> bool {
         target.chars().next(),
         Some('#') | Some('&') | Some('!') | Some('+')
     )
+}
+
+/// Character index where flyspell may begin checking a slash command.
+///
+/// Plain input is checked from the start. For slash commands, syntax and
+/// arguments are skipped; only message, topic, and reason text is checked.
+fn flyspell_text_start(chars: &[char]) -> usize {
+    let Some(first) = chars.iter().position(|c| !c.is_whitespace()) else {
+        return 0;
+    };
+    if chars[first] != '/' {
+        return 0;
+    }
+    let command_end = chars[first + 1..]
+        .iter()
+        .position(|c| c.is_whitespace())
+        .map_or(chars.len(), |i| first + 1 + i);
+    let command: String = chars[first + 1..command_end]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let args_start = skip_whitespace(chars, command_end);
+    let after_first = skip_token(chars, args_start);
+    let first_word: String = chars[args_start..after_first].iter().collect();
+    match command.as_str() {
+        "msg" | "notice" => skip_whitespace(chars, after_first),
+        "me" | "away" | "quit" => args_start,
+        "topic" if is_channel(&first_word) => skip_whitespace(chars, after_first),
+        "topic" => args_start,
+        "part" | "kick" => skip_whitespace(chars, after_first),
+        _ => chars.len(),
+    }
+}
+
+fn skip_whitespace(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_token(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
 }
 
 fn strip_prefixes(nick: &str) -> &str {
@@ -6716,6 +6759,112 @@ mod tests {
         app.current_mut().buffer.set_input("hello world ");
         app.refresh_flyspell();
         assert!(app.flyspell_ranges(ch).is_empty());
+    }
+
+    #[test]
+    fn flyspell_underlines_misspelled_server_input() {
+        let mut app = app_without_servers();
+        let server = app.new_buffer(0, "server".to_string(), Kind::Server);
+        app.switch_to(server);
+        app.current_mut().buffer.set_input("helo wrld ");
+        app.refresh_flyspell();
+        let base = app.current().buffer.prompt_len();
+        assert_eq!(
+            app.flyspell_ranges(server),
+            &[(base, base + 4), (base + 5, base + 9)]
+        );
+    }
+
+    #[test]
+    fn flyspell_text_start_for_slash_commands() {
+        fn checked(input: &str) -> String {
+            let chars: Vec<char> = input.chars().collect();
+            chars[flyspell_text_start(&chars)..].iter().collect()
+        }
+
+        assert_eq!(checked("helo wrld "), "helo wrld ");
+        assert_eq!(checked("/msg sabetts helo wrld "), "helo wrld ");
+        assert_eq!(checked("/notice sabetts helo "), "helo ");
+        assert_eq!(checked("/me waves at everyone "), "waves at everyone ");
+        assert_eq!(checked("/topic #chan new topic "), "new topic ");
+        assert_eq!(checked("/topic new topic "), "new topic ");
+        assert_eq!(checked("/part #chan bye now "), "bye now ");
+        assert_eq!(checked("/quit bye now "), "bye now ");
+        assert_eq!(checked("/kick sabetts bye now "), "bye now ");
+        assert_eq!(checked("/away brb lunch "), "brb lunch ");
+        assert_eq!(checked("/join #chan key "), "");
+        assert_eq!(checked("/nick newnick "), "");
+        assert_eq!(checked("/whois sabetts "), "");
+        assert_eq!(checked("/mode #chan +o sabetts "), "");
+        assert_eq!(checked("/nickserv identify secret "), "");
+        assert_eq!(checked("/quote PRIVMSG #chan :helo "), "");
+        assert_eq!(checked("/"), "");
+        assert_eq!(checked("/msg"), "");
+    }
+
+    #[test]
+    fn flyspell_checks_only_free_text_in_slash_commands() {
+        fn checked(app: &mut App, buffer: usize, input: &str) -> String {
+            app.current_mut().buffer.set_input(input);
+            app.refresh_flyspell();
+            let base = app.current().buffer.prompt_len();
+            app.flyspell_ranges(buffer)
+                .iter()
+                .map(|&(start, end)| {
+                    input
+                        .chars()
+                        .skip(start - base)
+                        .take(end - start)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        let mut app = app_without_servers();
+        let server = app.new_buffer(0, "server".to_string(), Kind::Server);
+        app.switch_to(server);
+        assert_eq!(checked(&mut app, server, "helo wrld "), "helo wrld");
+        assert_eq!(
+            checked(&mut app, server, "/msg sabetts helo wrld "),
+            "helo wrld"
+        );
+        assert_eq!(checked(&mut app, server, "/notice sabetts helo "), "helo");
+        assert_eq!(
+            checked(&mut app, server, "/me wavs everywun "),
+            "wavs everywun"
+        );
+        assert_eq!(
+            checked(&mut app, server, "/topic #chan nuu topik "),
+            "nuu topik"
+        );
+        assert_eq!(checked(&mut app, server, "/topic nuu topik "), "nuu topik");
+        assert_eq!(
+            checked(&mut app, server, "/part #chan byee noww "),
+            "byee noww"
+        );
+        assert_eq!(checked(&mut app, server, "/quit byee noww "), "byee noww");
+        assert_eq!(
+            checked(&mut app, server, "/kick sabetts byee noww "),
+            "byee noww"
+        );
+        assert_eq!(
+            checked(&mut app, server, "/away awayy messag "),
+            "awayy messag"
+        );
+        assert_eq!(checked(&mut app, server, "/join #chan key "), "");
+        assert_eq!(checked(&mut app, server, "/nick newnick "), "");
+        assert_eq!(checked(&mut app, server, "/whois sabetts "), "");
+        assert_eq!(checked(&mut app, server, "/nickserv identify secret "), "");
+
+        let channel = app.new_buffer(0, "#c".to_string(), Kind::Channel);
+        app.switch_to(channel);
+        assert_eq!(checked(&mut app, channel, "/msg sabetts helo "), "helo");
+
+        let help = app.new_buffer(0, "*Help*".to_string(), Kind::Help);
+        app.switch_to(help);
+        app.refresh_flyspell();
+        assert!(app.flyspell_ranges(help).is_empty());
     }
 
     #[test]
